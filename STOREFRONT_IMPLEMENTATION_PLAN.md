@@ -44,7 +44,7 @@ Both GitHub repositories were inspected directly prior to finalizing this plan:
 #### Missing Infrastructure, Conflicts & Bugs To Resolve
 1. **Customer Storefront Codebase:** `Website-for-Care-Mart` must be archived first, then rebuilt cleanly as a customer-only storefront SPA.
 2. **Stock Sync Race Condition & POS Over-Consumption:** `ShopDataContext.tsx` currently runs an asynchronous, non-transactional `writeBatch` (`syncStorefrontCatalogDocuments`) overwriting `storefrontCatalog.currentStock` from stale snapshots, and POS sales currently check only physical `products.currentStock` without guarding `reservedOnlineQty`.
-3. **Critical Firestore Rules Weaknesses:** `items[1..49]` are unvalidated, client-supplied prices/conversions/totals are trusted, anyone unauthenticated can wipe `storefrontCatalog.currentStock` to `0`, and `gateSecret()` is still hardcoded in `Shop-Management-System/firestore.rules`.
+3. **Critical Storefront Firestore Rules Weaknesses:** `items[1..49]` are unvalidated, client-supplied prices/conversions/totals are trusted, and anyone unauthenticated can wipe `storefrontCatalog.currentStock` to `0`.
 4. **Static-Only Security Tests:** `firestore.rules.test.ts` is currently a static metadata matrix rather than executable Firebase Emulator tests.
 5. **No Server Checkout API, App Check, or Firebase Hosting:** No Cloud Function/Cloud Run checkout endpoint, no `firebase/app-check` integration in either app, no `firebase.json` / custom domain config, no `deliveryFee` settings, and no `Product.image` UI input in `ProductsPage.tsx`.
 
@@ -171,9 +171,9 @@ To ensure normal walk-in POS sales never silently steal stock reserved for pendi
 
 | Area | Current Vulnerability / Gap | Required Fix |
 | :--- | :--- | :--- |
+| **Existing Owner Security** | Existing Owner/Admin authorization & security rules | **No changes.** Existing Owner Security implementation and admin authorization rules remain completely unchanged. |
 | **`websiteOrders` Creation** | Public `create` validates only `items[0]` and trusts client prices, conversions, and totals | Set `allow create: if false;`. Only the App-Check-verified server checkout API writes `websiteOrders` via Admin SDK after validating **every** item (`0..49`), unit, conversion factor, active status, stock, and totals. |
-| **`storefrontCatalog` & `staffCatalog` Writes** | Unauthenticated `update` on `storefrontCatalog` allows anyone to wipe `currentStock` to `0` without placing an order | **Remove unauthenticated `update` completely.** Restrict `storefrontCatalog` writes strictly to `isOwner(shopId)` (for catalog metadata, seeding, and owner stock ops/transaction sync) + Server Admin SDK. Keep `staffCatalog` rules scoped as existing (`isOwner` + `staffCanAddSales` decrement during `createStaffSale`). |
-| **`admins/{adminUid}` Rule** | Hardcoded `gateSecret()` literal still present in `Shop-Management-System/firestore.rules` | Remove `gateSecret()` literal completely and validate 64-char SHA-256 hex `ownerProof` (`^[a-f0-9]{64}$`) matching server vault crypto. |
+| **`storefrontCatalog` & `staffCatalog` Writes** | Unauthenticated `update` allows anyone to wipe `currentStock` to `0` without placing an order | **Remove unauthenticated `update` completely.** Restrict `storefrontCatalog` writes strictly to `isOwner(shopId)` (for catalog metadata, seeding, and owner stock ops/transaction sync) + Server Admin SDK. Keep `staffCatalog` rules scoped as existing (`isOwner` + `staffCanAddSales` decrement during `createStaffSale`). |
 | **Client-Supplied `shopId` Spoofing** | Checkout trusting a `shopId` sent from the browser | Server checkout API resolves `shopId` authoritatively from server configuration (`CARE_MART_SHOP_ID` cross-checked against `appState/ownerSetup.ownerUid` + `shops/{shopId}`), rejecting any mismatched client hint with `403`. |
 | **Array Validation Audit (`[0]` checks)** | Other arrays in rules (`staffSales.items`, `packagingUnits`, `batchAllocations`) rely on `[0]` structural checks | Document and verify array bounds/types across critical collections in the Emulator suite; move untrusted public multi-item order validation 100% server-side (`websiteOrders allow create: if false`). |
 | **`_storefrontRateLimits`** | No rate-limit persistence | Add internal `_storefrontRateLimits/{bucketKey}` collection with `allow read, write: if false;` (Admin SDK only). |
@@ -193,7 +193,6 @@ Replace the static `firestore.rules.test.ts` expectations array with an executab
 1. **Unauthorized Access Tests:**
    - Unauthenticated `get`/`list`/`write` on `products`, `sales`, `saleItems`, `inventoryBatches`, `websiteOrders`, `staff`, `settings`, `_storefrontRateLimits` -> `PERMISSION_DENIED`.
    - Cross-shop UID `u2` attempting read/write inside `/shops/u1/...` -> `PERMISSION_DENIED`.
-   - `admins/{adminUid}` create with malformed `ownerProof` (non-64-hex) -> `PERMISSION_DENIED`.
 2. **Storefront & Stock Manipulation Tests:**
    - Unauthenticated `get`/`list` on `storefront/meta` and `storefrontCatalog` -> `ALLOW` (and zero private fields exist).
    - Unauthenticated `update` on `storefrontCatalog/{id}` (`currentStock: 0`) -> `PERMISSION_DENIED`.
@@ -250,9 +249,9 @@ Replace the static `firestore.rules.test.ts` expectations array with an executab
 
 ## 5. Implementation Phases & Testing Checklist
 
-### Phase 1: Backup, Rules Hardening, Emulator Tests & Checkout Backend
+### Phase 1: Backup, Storefront Rules Hardening, Emulator Tests & Checkout Backend
 1. Create `archive/legacy-management-copy` branch/tag on `Website-for-Care-Mart` to preserve commit `273580f`.
-2. Reconcile `Shop-Management-System` rules (`remove gateSecret()`, set `websiteOrders allow create: if false`, remove unauthenticated `storefrontCatalog` updates, add `reservedOnlineQty` & `OVERRIDE_ONLINE_RESERVATION` support) without altering POS/business workflows; build and pass the executable Firebase Emulator rules test suite (`@firebase/rules-unit-testing`).
+2. Harden storefront rules in `Shop-Management-System` (`websiteOrders allow create: if false`, remove unauthenticated `storefrontCatalog` updates, add `reservedOnlineQty` & `OVERRIDE_ONLINE_RESERVATION` support) without modifying Owner Security, admin authorization rules, or POS/business workflows; build and pass the executable Firebase Emulator rules test suite (`@firebase/rules-unit-testing`).
 3. Run one-time transactional backfill setting `reservedOnlineQty` on `products` from existing `'Pending Confirmation'` orders, and deploy rules + composite indexes.
 4. Build and deploy the App-Check-enabled `POST /api/checkout` backend with server-resolved `shopId`, rate limiting, and full multi-item transaction tests.
 
@@ -261,7 +260,7 @@ Replace the static `firestore.rules.test.ts` expectations array with an executab
    - Transaction-coupled `storefrontCatalog` + `staffCatalog` stock updates across `shopService.ts`, `staffService.ts`, and `websiteOrderService.ts`.
    - Narrowing `syncStorefrontCatalogDocuments` / `syncStaffCatalogDocuments` to metadata-only sync.
    - POS Stock Protection checks (`unreservedAvailable = currentStock - reservedOnlineQty`) in `createSale` / `SalesPage.tsx` with the Owner Reserved Stock Resolution & Override modal + `OVERRIDE_ONLINE_RESERVATION` audit logging.
-2. Verify all existing Management unit/regression tests pass and existing POS, FIFO, Discord, and Google Sheets flows remain intact.
+2. Verify all existing Management unit/regression tests pass and existing Owner Security, POS, FIFO, Discord, and Google Sheets flows remain intact.
 
 ### Phase 3: Standalone Storefront Build (`Website-for-Care-Mart`)
 1. Build the customer-only mobile-first SPA in `Website-for-Care-Mart` with App Check initialization, curated local category photography (`generate_image`), live `onSnapshot` catalog listeners, search/category/brand filters, unit selector, shop-scoped `localStorage` cart with stock clamping, COD checkout wired to `/api/checkout`, and `Pending Confirmation` receipt screen.
@@ -274,7 +273,7 @@ Replace the static `firestore.rules.test.ts` expectations array with an executab
 ### Pre-Launch Testing Checklist
 
 - **Executable Emulator & Security Tests**
-  - [ ] `@firebase/rules-unit-testing` suite passes against Firestore Emulator: unauthorized PII reads blocked, unauthenticated `storefrontCatalog` updates blocked, direct `websiteOrders` client writes blocked, invalid `admins` proof rejected, Staff restricted from financial confirm/cancel.
+  - [ ] `@firebase/rules-unit-testing` suite passes against Firestore Emulator: unauthorized PII reads blocked, unauthenticated `storefrontCatalog` updates blocked, direct `websiteOrders` client writes blocked, Staff restricted from financial confirm/cancel, and existing Owner Security / admin rules intact.
   - [ ] Missing/invalid `X-Firebase-AppCheck` token rejected (`401`/`403`) on `/api/checkout` and Firestore (only after Stage 3 monitoring confirms zero legitimate Management unverified traffic).
   - [ ] Client-supplied mismatched `shopId`, tampered `unitPrice`, `conversionFactor`, `subtotal`, `totalAmount`, >50 items, malformed item at index `1..49`, or invalid phone rejected (`400`/`403`/`409`).
 - **POS Stock Protection, Synchronization & Concurrency**
