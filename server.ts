@@ -10,11 +10,25 @@ dotenv.config();
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const PROJECT_ID = (process.env.VITE_FIREBASE_PROJECT_ID || 'gen-lang-client-0942179409').trim();
-const DATABASE_ID = (process.env.VITE_FIREBASE_DATABASE_ID || 'ai-studio-36596f53-ce10-4ba0-aae2-9d7f9051d6fe').trim();
+// Requirement 4: Require production server configuration without hardcoded fallbacks
+const PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+const DATABASE_ID = (process.env.FIREBASE_DATABASE_ID || process.env.VITE_FIREBASE_DATABASE_ID || '').trim();
 const API_KEY = (process.env.VITE_FIREBASE_API_KEY || '').trim();
+const CONFIGURED_SHOP_ID = (process.env.VITE_PUBLIC_SHOP_ID || '').trim();
 
-// Initialize Firebase Admin SDK if not already initialized
+if (!PROJECT_ID) {
+  throw new Error('Fatal Startup Error: FIREBASE_PROJECT_ID or VITE_FIREBASE_PROJECT_ID environment variable is missing.');
+}
+
+if (!DATABASE_ID || DATABASE_ID === '(default)') {
+  throw new Error('Fatal Startup Error: FIREBASE_DATABASE_ID or VITE_FIREBASE_DATABASE_ID must be set to a named Firestore database ID (connecting to "(default)" is forbidden).');
+}
+
+if (!CONFIGURED_SHOP_ID) {
+  throw new Error('Fatal Startup Error: VITE_PUBLIC_SHOP_ID environment variable is missing.');
+}
+
+// Initialize Firebase Admin SDK
 let adminDb: Firestore | null = null;
 try {
   let app: App;
@@ -28,7 +42,7 @@ try {
   }
   adminDb = getFirestore(app, DATABASE_ID);
 } catch (err) {
-  console.warn('[Server] Admin SDK initialization warning:', err instanceof Error ? err.message : err);
+  console.error('[Server] Fatal Admin SDK initialization error:', err);
 }
 
 // In-memory rate limiting: max 5 requests per 60s per IP
@@ -61,9 +75,6 @@ interface CachedOrderResponse {
 }
 const idempotencyCache = new Map<string, CachedOrderResponse>();
 const IDEMPOTENCY_TTL_MS = 10 * 60_000;
-
-// Preview order ledger for development/preview environments where Admin SDK ADC lacks IAM roles
-export const previewOrdersLedger = new Map<string, Record<string, unknown>>();
 
 interface CheckoutOrderItemInput {
   productId: string;
@@ -233,6 +244,7 @@ export function createCheckoutApp() {
       publicConfig: {
         projectId: PROJECT_ID,
         firestoreDatabaseId: DATABASE_ID,
+        shopId: CONFIGURED_SHOP_ID,
       },
     });
   });
@@ -259,9 +271,9 @@ export function createCheckoutApp() {
       return;
     }
 
-    // 3. Validation
-    if (!shopId || typeof shopId !== 'string' || !/^[A-Za-z0-9_-]{3,128}$/.test(shopId)) {
-      res.status(400).json({ error: 'Valid shopId is required.' });
+    // 3. Requirement 2: Strict shopId validation against configured VITE_PUBLIC_SHOP_ID
+    if (!shopId || typeof shopId !== 'string' || shopId !== CONFIGURED_SHOP_ID) {
+      res.status(403).json({ error: 'Forbidden: Invalid or unauthorized shop identifier.' });
       return;
     }
 
@@ -320,8 +332,8 @@ export function createCheckoutApp() {
     try {
       // 4. Authoritative Catalog & Stock Recalculation
       const [catalogMap, storefrontMeta] = await Promise.all([
-        fetchAuthoritativeCatalog(shopId),
-        fetchAuthoritativeMeta(shopId),
+        fetchAuthoritativeCatalog(CONFIGURED_SHOP_ID),
+        fetchAuthoritativeMeta(CONFIGURED_SHOP_ID),
       ]);
 
       let subtotal = 0;
@@ -411,8 +423,8 @@ export function createCheckoutApp() {
 
       const orderHeader = {
         id: orderId,
-        ownerUid: shopId,
-        shopId,
+        ownerUid: CONFIGURED_SHOP_ID,
+        shopId: CONFIGURED_SHOP_ID,
         orderNumber,
         customerName: name,
         customerPhone: phone,
@@ -429,42 +441,39 @@ export function createCheckoutApp() {
         updatedAt: new Date().toISOString(),
       };
 
-      // 6. Persist order
-      let writtenToFirestore = false;
-      if (adminDb) {
-        try {
-          const batch = adminDb.batch();
-          const orderDocRef = adminDb.collection('shops').doc(shopId).collection('websiteOrders').doc(orderId);
-          batch.set(orderDocRef, {
-            ...orderHeader,
-            createdAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-
-          for (const line of validatedLines) {
-            const lineRef = orderDocRef.collection('items').doc();
-            batch.set(lineRef, {
-              ...line,
-              createdAt: FieldValue.serverTimestamp(),
-            });
-          }
-
-          await batch.commit();
-          writtenToFirestore = true;
-        } catch (dbErr: any) {
-          // In the AI Studio preview environment, ADC service account may not have datastore.user role.
-          // Fall back gracefully to preview memory store with clear, safe diagnostic.
-          console.warn(
-            `[Server Checkout] Admin SDK write skipped (${dbErr?.code || 'auth_preview'}). Stored in preview order ledger.`
-          );
-        }
+      // 6. Requirements 1 & 5: Strict persistence verification & HTTP 503 on write failure (no preview ledger fallback)
+      if (!adminDb) {
+        res.status(503).json({
+          error: 'Service temporarily unavailable: Firestore database connection is not established.',
+        });
+        return;
       }
 
-      previewOrdersLedger.set(orderId, {
-        header: orderHeader,
-        items: validatedLines,
-        writtenToFirestore,
-      });
+      try {
+        const batch = adminDb.batch();
+        const orderDocRef = adminDb.collection('shops').doc(CONFIGURED_SHOP_ID).collection('websiteOrders').doc(orderId);
+        batch.set(orderDocRef, {
+          ...orderHeader,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        for (const line of validatedLines) {
+          const lineRef = orderDocRef.collection('items').doc();
+          batch.set(lineRef, {
+            ...line,
+            createdAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        await batch.commit();
+      } catch (dbErr: any) {
+        console.error('[Server Checkout] Critical Firestore batch write failure:', dbErr);
+        res.status(503).json({
+          error: 'Order could not be confirmed at this time due to a database error. Please try again later.',
+        });
+        return;
+      }
 
       const successResponse = {
         success: true,

@@ -21,10 +21,7 @@ let currentSubscribedShopId: string | null = null;
 
 /**
  * Resolves the shopId authoritatively.
- * 1. Checks VITE_PUBLIC_SHOP_ID from environment.
- * 2. Checks URL query parameter `?shop=<shopId>` if valid.
- * 3. Fails closed with an explicit error if neither exists.
- * Never queries private internal collections or falls back to 'default_shop'.
+ * Requirement 3: Read VITE_PUBLIC_SHOP_ID strictly. Remove URL query parameter shopId override.
  */
 export function resolveShopId(): string {
   const env: Record<string, string | undefined> =
@@ -32,20 +29,11 @@ export function resolveShopId(): string {
       ? (import.meta.env as unknown as Record<string, string | undefined>)
       : {};
 
-  let shopId = (env.VITE_PUBLIC_SHOP_ID || '').trim();
-
-  // URL query parameter takes priority if present and valid (alphanumeric/hyphens)
-  if (typeof window !== 'undefined' && window.location?.search) {
-    const params = new URLSearchParams(window.location.search);
-    const paramShop = (params.get('shop') || '').trim();
-    if (paramShop && /^[A-Za-z0-9_-]{3,128}$/.test(paramShop)) {
-      shopId = paramShop;
-    }
-  }
+  const shopId = (env.VITE_PUBLIC_SHOP_ID || '').trim();
 
   if (!shopId) {
     throw new Error(
-      'Store identifier is not configured. Please set VITE_PUBLIC_SHOP_ID in your environment variables or provide a valid ?shop= parameter.'
+      'Store identifier is not configured. Please set VITE_PUBLIC_SHOP_ID in your environment variables.'
     );
   }
 
@@ -120,7 +108,6 @@ export function mapSafeStorefrontMeta(
 
 /**
  * Real-time listener for public storefront metadata.
- * Deduplicates active listeners and handles cleanup.
  */
 export function subscribeStorefrontMeta(
   shopId: string,
@@ -164,8 +151,6 @@ export function subscribeStorefrontMeta(
 
 /**
  * Real-time listener for public storefront catalog.
- * Reads exclusively from `shops/{shopId}/storefrontCatalog` filtered to `isActive == true`.
- * Deduplicates active listeners and handles safe disconnection states.
  */
 export function subscribeStorefrontCatalog(
   shopId: string,
@@ -212,8 +197,6 @@ export function subscribeStorefrontCatalog(
 
 /**
  * Submits checkout order through the trusted backend endpoint `POST /api/checkout`.
- * Client totals and prices are never trusted directly by the server.
- * Uses an idempotency key to prevent double submissions.
  */
 export async function submitCheckoutOrder(
   shopId: string,
@@ -234,7 +217,6 @@ export async function submitCheckoutOrder(
     throw new Error('Shop identifier is missing.');
   }
 
-  // Generate unique idempotency key for this checkout attempt
   const idempotencyKey =
     typeof crypto !== 'undefined' && crypto.randomUUID
       ? crypto.randomUUID()
