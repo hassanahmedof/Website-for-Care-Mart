@@ -1,8 +1,6 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
-  doc,
-  getDocFromServer,
   getFirestore,
   initializeFirestore,
   persistentLocalCache,
@@ -42,21 +40,8 @@ function initDb() {
 export const db = initDb();
 export const auth = getAuth(app);
 
-// Primary Owner sign-in provider: keep standard identity scopes ONLY so accounts in
-// Google's Advanced Protection Program are not blocked at login by sensitive Workspace scopes.
 export const googleAuthProvider = new GoogleAuthProvider();
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
-
-// Optional browser OAuth provider specifically for requesting Google Sheets access when desired.
-export const googleSheetsAuthProvider = new GoogleAuthProvider();
-googleSheetsAuthProvider.addScope('https://www.googleapis.com/auth/spreadsheets');
-googleSheetsAuthProvider.setCustomParameters({ prompt: 'consent select_account' });
-
-export function getStaffProvisionAuth() {
-  const existing = getApps().find((a) => a.name === 'StaffProvisioner');
-  const secondaryApp = existing || initializeApp(firebaseConfig, 'StaffProvisioner');
-  return getAuth(secondaryApp);
-}
 
 export enum OperationType {
   CREATE = 'create',
@@ -109,15 +94,3 @@ export function handleFirestoreError(
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
-
-export async function testConnection(): Promise<void> {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration. Firestore client is offline.');
-    }
-  }
-}
-
-void testConnection();

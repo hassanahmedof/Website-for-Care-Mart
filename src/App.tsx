@@ -1,320 +1,400 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
-import { ErrorBoundary } from './components/ErrorBoundary';
-import { Layout } from './components/Layout';
-import { LoginScreen } from './components/LoginScreen';
-import { AuthProvider, useAuth } from './contexts/AuthContext';
-import { GoogleSheetsSyncProvider } from './contexts/GoogleSheetsSyncContext';
-import { OfflineSyncProvider } from './contexts/OfflineSyncContext';
-import { ShopDataProvider, useShopData } from './contexts/ShopDataContext';
-import { ThemeProvider } from './contexts/ThemeContext';
-import { ToastProvider, useToast } from './contexts/ToastContext';
-import { initializeDiscordQueueWorker } from './services/discordNotificationService';
-import type { NavSection, StaffPortalSection } from './types/shop';
+import React, { useState, useEffect } from 'react';
+import { Loader2, Store, AlertTriangle } from 'lucide-react';
+import {
+  discoverShopId,
+  subscribeStorefrontMeta,
+  subscribeStorefrontCatalog,
+  submitCheckoutOrder,
+} from './lib/storefrontService';
+import type {
+  StorefrontCatalogItem,
+  StorefrontMeta,
+  CartItem,
+} from './types/storefront';
+import { Header } from './components/Header';
+import { ProductGrid } from './components/ProductGrid';
+import { CartDrawer } from './components/CartDrawer';
+import { CheckoutModal } from './components/CheckoutModal';
+import { OrderConfirmationModal } from './components/OrderConfirmationModal';
 
-const ActivityLogsPage = lazy(() =>
-  import('./pages/ActivityLogsPage').then((m) => ({ default: m.ActivityLogsPage }))
-);
-const AnalyticsPage = lazy(() =>
-  import('./pages/AnalyticsPage').then((m) => ({ default: m.AnalyticsPage }))
-);
-const DashboardPage = lazy(() =>
-  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage }))
-);
-const ExpensesPage = lazy(() =>
-  import('./pages/ExpensesPage').then((m) => ({ default: m.ExpensesPage }))
-);
-const InventoryPage = lazy(() =>
-  import('./pages/InventoryPage').then((m) => ({ default: m.InventoryPage }))
-);
-const ProductsPage = lazy(() =>
-  import('./pages/ProductsPage').then((m) => ({ default: m.ProductsPage }))
-);
-const PurchasesPage = lazy(() =>
-  import('./pages/PurchasesPage').then((m) => ({ default: m.PurchasesPage }))
-);
-const ReportsPage = lazy(() =>
-  import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage }))
-);
-const SalesPage = lazy(() =>
-  import('./pages/SalesPage').then((m) => ({ default: m.SalesPage }))
-);
-const SettingsPage = lazy(() =>
-  import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
-);
-const StaffManagementPage = lazy(() =>
-  import('./pages/StaffManagementPage').then((m) => ({ default: m.StaffManagementPage }))
-);
-const StaffPortalView = lazy(() =>
-  import('./pages/StaffPortalView').then((m) => ({ default: m.StaffPortalView }))
-);
-const StockAdjustmentsPage = lazy(() =>
-  import('./pages/StockAdjustmentsPage').then((m) => ({ default: m.StockAdjustmentsPage }))
-);
+export default function App() {
+  const [shopId, setShopId] = useState<string | null>(null);
+  const [meta, setMeta] = useState<StorefrontMeta | null>(null);
+  const [catalog, setCatalog] = useState<StorefrontCatalogItem[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [initError, setInitError] = useState<string | null>(null);
 
-function PageSuspenseFallback() {
-  return (
-    <div className="cm-surface border rounded-xl p-6 text-sm text-[var(--cm-text-secondary)]">
-      Loading view...
-    </div>
-  );
-}
+  const [searchQuery, setSearchQuery] = useState('');
+  const [cartItems, setCartItems] = useState<CartItem[]>([]);
+  const [isCartOpen, setIsCartOpen] = useState(false);
+  const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
+  const [confirmedOrder, setConfirmedOrder] = useState<{ orderId: string; orderNumber: string; totalAmount: number } | null>(null);
+  const [stockAlertMessage, setStockAlertMessage] = useState<string | null>(null);
 
-const RESTRICTED_STAFF_PREFIXES = [
-  '/admin',
-  '/staff',
-  '/products',
-  '/inventory',
-  '/purchases',
-  '/expenses',
-  '/adjustments',
-  '/analytics',
-  '/reports',
-  '/activity',
-  '/settings',
-];
-
-function isRestrictedPathForStaff(pathname: string): boolean {
-  const lower = pathname.toLowerCase();
-  return RESTRICTED_STAFF_PREFIXES.some(
-    (prefix) => lower === prefix || lower.startsWith(`${prefix}/`)
-  );
-}
-
-function OwnerLowStockLoginNotifier({ onNavigate }: { onNavigate: (section: NavSection) => void }) {
-  const { user, sessionRole, shopReady } = useAuth();
-  const { products, loading } = useShopData();
-  const { showToast, clearToasts } = useToast();
-
+  // 1. Discover shopId on mount
   useEffect(() => {
-    if (!user || sessionRole !== 'owner') {
-      clearToasts();
-      return;
-    }
-    if (!shopReady || loading) return;
-
-    const sessionKey = `cm_low_stock_notified_${user.uid}`;
-    try {
-      if (sessionStorage.getItem(sessionKey) === '1') {
-        return;
-      }
-      sessionStorage.setItem(sessionKey, '1');
-    } catch {
-      // Proceed if sessionStorage is unavailable
-    }
-
-    const activeProducts = products.filter((p) => p.isActive !== false);
-    const outOfStockCount = activeProducts.filter((p) => p.currentStock <= 0).length;
-    const lowStockCount = activeProducts.filter(
-      (p) => p.currentStock > 0 && p.currentStock <= p.minStockLevel
-    ).length;
-    const totalAlerts = outOfStockCount + lowStockCount;
-
-    if (totalAlerts <= 0) return;
-
-    const summaryParts: string[] = [];
-    if (outOfStockCount > 0) {
-      summaryParts.push(`${outOfStockCount} out of stock`);
-    }
-    if (lowStockCount > 0) {
-      summaryParts.push(`${lowStockCount} at or below min stock level`);
-    }
-
-    showToast({
-      id: `low-stock-login-${user.uid}`,
-      title: 'Low Stock Alert',
-      tone: outOfStockCount > 0 ? 'error' : 'warning',
-      message: `${totalAlerts} ${totalAlerts === 1 ? 'product requires' : 'products require'} immediate inventory review (${summaryParts.join(', ')}).`,
-      actionLabel: 'Review Inventory',
-      onAction: () => onNavigate('inventory'),
-      durationMs: 15000,
-    });
-  }, [user, sessionRole, shopReady, loading, products, showToast, clearToasts, onNavigate]);
-
-  useEffect(() => {
+    let isMounted = true;
+    discoverShopId()
+      .then((id) => {
+        if (isMounted) setShopId(id);
+      })
+      .catch((err) => {
+        if (isMounted) {
+          setInitError(err instanceof Error ? err.message : 'Failed to connect to shop database.');
+          setIsLoading(false);
+        }
+      });
     return () => {
-      clearToasts();
+      isMounted = false;
     };
-  }, [clearToasts]);
-
-  return null;
-}
-
-function MainApp() {
-  const { user, sessionRole, loading, initializingShop, shopReady, authError, retryInitialization, logout } = useAuth();
-  const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
-  const [staffSection, setStaffSection] = useState<StaffPortalSection>('dashboard');
-  const [currentPath, setCurrentPath] = useState(() => window.location.pathname);
-
-  useEffect(() => {
-    const onPopState = () => setCurrentPath(window.location.pathname);
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  // 2. Subscribe to storefront meta and catalog when shopId is available
   useEffect(() => {
-    if (!user) return;
-    return initializeDiscordQueueWorker();
-  }, [user]);
+    if (!shopId) return;
 
-  if (loading || initializingShop) {
-    return (
-      <div className="min-h-screen bg-[var(--cm-bg-app)] flex items-center justify-center p-6">
-        <div className="text-sm text-[var(--cm-text-secondary)] font-medium">Loading shop workspace...</div>
-      </div>
+    let loadedMeta = false;
+    let loadedCatalog = false;
+
+    const checkDone = () => {
+      if (loadedMeta && loadedCatalog) {
+        setIsLoading(false);
+      }
+    };
+
+    const unsubMeta = subscribeStorefrontMeta(
+      shopId,
+      (m) => {
+        setMeta(m);
+        loadedMeta = true;
+        checkDone();
+      },
+      () => {
+        loadedMeta = true;
+        checkDone();
+      }
     );
-  }
 
-  if (!user) {
-    return <LoginScreen />;
-  }
-
-  if (!shopReady) {
-    return (
-      <div className="min-h-screen bg-[var(--cm-bg-app)] flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-[var(--cm-bg-surface)] border border-[var(--cm-border)] rounded-xl p-6 space-y-4">
-          <h2 className="text-base font-semibold text-[var(--cm-text-primary)]">Unable to open shop workspace</h2>
-          <p className="text-sm text-[var(--cm-text-secondary)] break-words">
-            {authError || 'Please retry initializing your shop database.'}
-          </p>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void retryInitialization()}
-              className="px-4 py-2 text-sm font-semibold text-white bg-[var(--cm-accent)] hover:bg-[var(--cm-accent-hover)] rounded-lg cursor-pointer"
-            >
-              Retry
-            </button>
-            <button
-              type="button"
-              onClick={() => void logout()}
-              className="px-4 py-2 text-sm font-medium text-[var(--cm-text-secondary)] border border-[var(--cm-border)] hover:bg-[var(--cm-bg-subtle)] rounded-lg cursor-pointer"
-            >
-              Sign Out
-            </button>
-          </div>
-        </div>
-      </div>
+    const unsubCatalog = subscribeStorefrontCatalog(
+      shopId,
+      (items) => {
+        setCatalog(items);
+        loadedCatalog = true;
+        checkDone();
+      },
+      (err) => {
+        setInitError(err.message);
+        setIsLoading(false);
+      }
     );
-  }
 
-  // Strict Role-Based Portal Routing: Sales Staff can ONLY render StaffPortalView and are blocked from Admin URLs
-  if (sessionRole === 'sales_staff') {
-    if (isRestrictedPathForStaff(currentPath)) {
-      return (
-        <div className="min-h-screen bg-[var(--cm-bg-app)] flex items-center justify-center p-6">
-          <div className="max-w-md w-full bg-[var(--cm-bg-surface)] border border-[var(--cm-border)] rounded-xl p-6 space-y-4">
-            <h2 className="text-base font-semibold text-[var(--cm-danger)]">Access Denied</h2>
-            <p className="text-sm text-[var(--cm-text-secondary)]">
-              Sales Staff accounts are not authorized to access Owner/Admin pages, business analytics, or system settings.
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                window.history.replaceState(null, '', '/');
-                setCurrentPath('/');
-              }}
-              className="px-4 py-2 text-sm font-semibold text-white bg-[var(--cm-accent)] hover:bg-[var(--cm-accent-hover)] rounded-lg cursor-pointer"
-            >
-              Return to Sales Staff Portal
-            </button>
-          </div>
-        </div>
+    // Fallback timeout in case listeners take too long
+    const timer = setTimeout(() => {
+      setIsLoading(false);
+    }, 4000);
+
+    return () => {
+      clearTimeout(timer);
+      unsubMeta();
+      unsubCatalog();
+    };
+  }, [shopId]);
+
+  // 3. Load cart from localStorage scoped to shopId
+  useEffect(() => {
+    if (!shopId) return;
+    try {
+      const saved = localStorage.getItem(`caremart_cart_${shopId}`);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          setCartItems(parsed);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, [shopId]);
+
+  // 4. Save cart to localStorage and clamp against live catalog stock
+  useEffect(() => {
+    if (!shopId || catalog.length === 0) return;
+
+    setCartItems((prevItems) => {
+      let clamped = false;
+      const updated = prevItems
+        .map((item) => {
+          const prod = catalog.find((p) => p.productId === item.productId || p.id === item.productId);
+          if (!prod || !prod.isActive || Number(prod.currentStock) <= 0) {
+            clamped = true;
+            return null; // out of stock entirely
+          }
+          const maxBase = Number(prod.currentStock) || 0;
+          if (item.baseQuantity > maxBase) {
+            clamped = true;
+            const maxUnits = Math.floor(maxBase / item.conversionFactor);
+            if (maxUnits <= 0) return null;
+            return {
+              ...item,
+              quantity: maxUnits,
+              baseQuantity: maxUnits * item.conversionFactor,
+              maxAvailableBase: maxBase,
+            };
+          }
+          return {
+            ...item,
+            maxAvailableBase: maxBase,
+          };
+        })
+        .filter(Boolean) as CartItem[];
+
+      if (clamped) {
+        setStockAlertMessage('Some items in your bag were adjusted or removed due to live stock updates.');
+        setTimeout(() => setStockAlertMessage(null), 5000);
+      }
+
+      try {
+        localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(updated));
+      } catch {
+        // ignore
+      }
+      return updated;
+    });
+  }, [catalog, shopId]);
+
+  const handleAddToCart = (
+    product: StorefrontCatalogItem,
+    unitName: string,
+    conversionFactor: number,
+    unitPrice: number,
+    qty: number
+  ) => {
+    if (!shopId) return;
+    const baseQtyNeeded = qty * conversionFactor;
+    const currentStock = Number(product.currentStock) || 0;
+
+    setCartItems((prev) => {
+      const existingIdx = prev.findIndex(
+        (i) => i.productId === product.id && i.unitName === unitName
       );
+
+      let next: CartItem[];
+      if (existingIdx >= 0) {
+        const cur = prev[existingIdx];
+        const nextQty = cur.quantity + qty;
+        const nextBase = nextQty * conversionFactor;
+        if (nextBase > currentStock) {
+          alert(`Cannot add more. Only ${currentStock} ${product.baseUnit || 'units'} available in stock.`);
+          return prev;
+        }
+        next = [...prev];
+        next[existingIdx] = {
+          ...cur,
+          quantity: nextQty,
+          baseQuantity: nextBase,
+        };
+      } else {
+        if (baseQtyNeeded > currentStock) {
+          alert(`Insufficient stock. Only ${currentStock} available.`);
+          return prev;
+        }
+        next = [
+          ...prev,
+          {
+            productId: product.id,
+            productName: product.name,
+            category: product.category,
+            brand: product.brand,
+            unitName,
+            conversionFactor,
+            unitPrice,
+            quantity: qty,
+            baseQuantity: baseQtyNeeded,
+            maxAvailableBase: currentStock,
+            image: product.image,
+          },
+        ];
+      }
+
+      try {
+        localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const handleUpdateQuantity = (productId: string, unitName: string, delta: number) => {
+    if (!shopId) return;
+    setCartItems((prev) => {
+      const next = prev
+        .map((item) => {
+          if (item.productId === productId && item.unitName === unitName) {
+            const nextQty = item.quantity + delta;
+            if (nextQty <= 0) return null;
+            const nextBase = nextQty * item.conversionFactor;
+            if (nextBase > item.maxAvailableBase) {
+              alert('Cannot exceed available stock.');
+              return item;
+            }
+            return {
+              ...item,
+              quantity: nextQty,
+              baseQuantity: nextBase,
+            };
+          }
+          return item;
+        })
+        .filter(Boolean) as CartItem[];
+
+      try {
+        localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const handleRemoveItem = (productId: string, unitName: string) => {
+    if (!shopId) return;
+    setCartItems((prev) => {
+      const next = prev.filter((i) => !(i.productId === productId && i.unitName === unitName));
+      try {
+        localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
+  const handleProceedToCheckout = () => {
+    setIsCartOpen(false);
+    setIsCheckoutOpen(true);
+  };
+
+  const handleSubmitOrder = async (
+    customer: { name: string; phone: string; address: string; notes?: string },
+    deliveryFee: number
+  ) => {
+    if (!shopId) throw new Error('Shop not initialized.');
+    const result = await submitCheckoutOrder(shopId, cartItems, customer, deliveryFee);
+    const totalAmount = cartItems.reduce((s, i) => s + i.quantity * i.unitPrice, 0) + deliveryFee;
+
+    // Clear cart
+    setCartItems([]);
+    try {
+      localStorage.removeItem(`caremart_cart_${shopId}`);
+    } catch {
+      // ignore
     }
 
+    setIsCheckoutOpen(false);
+    setConfirmedOrder({
+      orderId: result.orderId,
+      orderNumber: result.orderNumber,
+      totalAmount,
+    });
+  };
+
+  const totalCartCount = cartItems.reduce((sum, i) => sum + i.quantity, 0);
+
+  if (isLoading) {
     return (
-      <ShopDataProvider>
-        <OfflineSyncProvider>
-          <Layout
-            activeSection={staffSection}
-            onNavigate={(s) => setStaffSection(s as StaffPortalSection)}
-          >
-            <Suspense fallback={<PageSuspenseFallback />}>
-              <StaffPortalView activeSection={staffSection} onNavigate={setStaffSection} />
-            </Suspense>
-          </Layout>
-        </OfflineSyncProvider>
-      </ShopDataProvider>
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4">
+        <div className="bg-white rounded-3xl shadow-sm border border-slate-200 p-8 max-w-sm w-full text-center space-y-4">
+          <Loader2 className="w-10 h-10 animate-spin text-emerald-600 mx-auto" />
+          <h2 className="text-lg font-bold text-slate-900">Loading CareMart Storefront...</h2>
+          <p className="text-xs text-slate-500">Connecting to live catalog and store metadata.</p>
+        </div>
+      </div>
     );
   }
 
-  if (sessionRole !== 'owner') {
+  if (initError) {
     return (
-      <div className="min-h-screen bg-[var(--cm-bg-app)] flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-[var(--cm-bg-surface)] border border-[var(--cm-border)] rounded-xl p-6 space-y-4">
-          <h2 className="text-base font-semibold text-[var(--cm-danger)]">Access Denied</h2>
-          <p className="text-sm text-[var(--cm-text-secondary)] break-words">
-            {authError ||
-              'Access Denied. This account is not authorized to access the Owner/Admin panel.'}
-          </p>
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4">
+        <div className="bg-white rounded-3xl shadow-sm border border-slate-200 p-8 max-w-md w-full text-center space-y-4">
+          <div className="w-12 h-12 bg-rose-100 text-rose-600 rounded-2xl flex items-center justify-center mx-auto">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <h2 className="text-xl font-bold text-slate-900">Connection Error</h2>
+          <p className="text-slate-600 text-sm">{initError}</p>
           <button
-            type="button"
-            onClick={() => void logout()}
-            className="px-4 py-2 text-sm font-semibold text-white bg-[var(--cm-accent)] hover:bg-[var(--cm-accent-hover)] rounded-lg cursor-pointer"
+            onClick={() => window.location.reload()}
+            className="bg-slate-900 hover:bg-slate-800 text-white font-medium px-5 py-2.5 rounded-xl text-sm transition-colors"
           >
-            Sign Out
+            Retry Connection
           </button>
         </div>
       </div>
     );
   }
 
-  const renderOwnerPage = () => {
-    switch (activeSection) {
-      case 'dashboard':
-        return <DashboardPage onNavigate={setActiveSection} />;
-      case 'sales':
-        return <SalesPage />;
-      case 'staff':
-        return <StaffManagementPage />;
-      case 'products':
-        return <ProductsPage onOpenCatalogSettings={() => setActiveSection('settings')} />;
-      case 'inventory':
-        return <InventoryPage />;
-      case 'purchases':
-        return <PurchasesPage />;
-      case 'expenses':
-        return <ExpensesPage />;
-      case 'adjustments':
-        return <StockAdjustmentsPage />;
-      case 'analytics':
-        return <AnalyticsPage />;
-      case 'reports':
-        return <ReportsPage />;
-      case 'activity':
-        return <ActivityLogsPage />;
-      case 'settings':
-        return <SettingsPage />;
-    }
-  };
-
   return (
-    <ShopDataProvider>
-      <OfflineSyncProvider>
-        <GoogleSheetsSyncProvider onNavigateToSettings={() => setActiveSection('settings')}>
-          <OwnerLowStockLoginNotifier onNavigate={setActiveSection} />
-          <Layout
-            activeSection={activeSection}
-            onNavigate={(s) => setActiveSection(s as NavSection)}
-          >
-            <Suspense fallback={<PageSuspenseFallback />}>{renderOwnerPage()}</Suspense>
-          </Layout>
-        </GoogleSheetsSyncProvider>
-      </OfflineSyncProvider>
-    </ShopDataProvider>
-  );
-}
+    <div className="min-h-screen bg-slate-50 flex flex-col selection:bg-emerald-600 selection:text-white">
+      <Header
+        meta={meta}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        cartCount={totalCartCount}
+        onOpenCart={() => setIsCartOpen(true)}
+      />
 
-export default function App() {
-  return (
-    <ErrorBoundary>
-      <ThemeProvider>
-        <ToastProvider>
-          <AuthProvider>
-            <MainApp />
-          </AuthProvider>
-        </ToastProvider>
-      </ThemeProvider>
-    </ErrorBoundary>
+      {stockAlertMessage && (
+        <div className="bg-amber-500 text-white text-xs font-semibold py-2 px-4 text-center flex items-center justify-center gap-2">
+          <AlertTriangle className="w-4 h-4" />
+          <span>{stockAlertMessage}</span>
+        </div>
+      )}
+
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        <ProductGrid
+          products={catalog}
+          searchQuery={searchQuery}
+          onAddToCart={handleAddToCart}
+        />
+      </main>
+
+      <footer className="bg-white border-t border-slate-200 mt-16 py-8 px-4 sm:px-6 lg:px-8 text-center text-xs text-slate-500 space-y-2">
+        <div className="flex items-center justify-center gap-2 font-semibold text-slate-800 text-sm">
+          <Store className="w-4 h-4 text-emerald-600" />
+          <span>{meta?.shopName || 'CareMart Superstore & Pharmacy'}</span>
+        </div>
+        <p>{meta?.address || 'Pakistan'} • Cash on Delivery Online Storefront</p>
+        <p className="text-slate-400 pt-2">© {new Date().getFullYear()} CareMart. All rights reserved.</p>
+      </footer>
+
+      {/* Cart Drawer */}
+      <CartDrawer
+        isOpen={isCartOpen}
+        onClose={() => setIsCartOpen(false)}
+        items={cartItems}
+        meta={meta}
+        onUpdateQuantity={handleUpdateQuantity}
+        onRemoveItem={handleRemoveItem}
+        onProceedToCheckout={handleProceedToCheckout}
+      />
+
+      {/* Checkout Modal */}
+      <CheckoutModal
+        isOpen={isCheckoutOpen}
+        onClose={() => setIsCheckoutOpen(false)}
+        items={cartItems}
+        meta={meta}
+        onSubmitOrder={handleSubmitOrder}
+      />
+
+      {/* Order Confirmation Modal */}
+      <OrderConfirmationModal
+        isOpen={Boolean(confirmedOrder)}
+        orderNumber={confirmedOrder?.orderNumber || ''}
+        totalAmount={confirmedOrder?.totalAmount || 0}
+        meta={meta}
+        onClose={() => setConfirmedOrder(null)}
+      />
+    </div>
   );
 }
