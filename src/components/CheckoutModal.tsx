@@ -218,3 +218,5 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     </div>
   );
 };
+
+export default CheckoutModal;

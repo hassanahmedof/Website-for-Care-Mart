@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Loader2, Store, AlertTriangle } from 'lucide-react';
+import { Loader2, Store, AlertTriangle, WifiOff } from 'lucide-react';
 import {
   discoverShopId,
   subscribeStorefrontMeta,
@@ -23,15 +23,36 @@ export default function App() {
   const [catalog, setCatalog] = useState<StorefrontCatalogItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [initError, setInitError] = useState<string | null>(null);
+  const [isOffline, setIsOffline] = useState(
+    typeof navigator !== 'undefined' ? !navigator.onLine : false
+  );
+  const [isFromCache, setIsFromCache] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
-  const [confirmedOrder, setConfirmedOrder] = useState<{ orderId: string; orderNumber: string; totalAmount: number } | null>(null);
+  const [confirmedOrder, setConfirmedOrder] = useState<{
+    orderId: string;
+    orderNumber: string;
+    totalAmount: number;
+  } | null>(null);
   const [stockAlertMessage, setStockAlertMessage] = useState<string | null>(null);
 
-  // 1. Discover shopId on mount
+  // Monitor network online/offline state
+  useEffect(() => {
+    const handleOnline = () => setIsOffline(false);
+    const handleOffline = () => setIsOffline(true);
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  // 1. Authoritatively discover/resolve shopId on mount
   useEffect(() => {
     let isMounted = true;
     discoverShopId()
@@ -49,7 +70,7 @@ export default function App() {
     };
   }, []);
 
-  // 2. Subscribe to storefront meta and catalog when shopId is available
+  // 2. Subscribe to storefront meta and public catalog when shopId is available
   useEffect(() => {
     if (!shopId) return;
 
@@ -64,8 +85,9 @@ export default function App() {
 
     const unsubMeta = subscribeStorefrontMeta(
       shopId,
-      (m) => {
+      (m, fromCache) => {
         setMeta(m);
+        if (fromCache) setIsFromCache(true);
         loadedMeta = true;
         checkDone();
       },
@@ -77,8 +99,9 @@ export default function App() {
 
     const unsubCatalog = subscribeStorefrontCatalog(
       shopId,
-      (items) => {
+      (items, fromCache) => {
         setCatalog(items);
+        if (fromCache) setIsFromCache(true);
         loadedCatalog = true;
         checkDone();
       },
@@ -124,7 +147,9 @@ export default function App() {
       let clamped = false;
       const updated = prevItems
         .map((item) => {
-          const prod = catalog.find((p) => p.productId === item.productId || p.id === item.productId);
+          const prod = catalog.find(
+            (p) => p.productId === item.productId || p.id === item.productId
+          );
           if (!prod || !prod.isActive || Number(prod.currentStock) <= 0) {
             clamped = true;
             return null; // out of stock entirely
@@ -149,7 +174,9 @@ export default function App() {
         .filter(Boolean) as CartItem[];
 
       if (clamped) {
-        setStockAlertMessage('Some items in your bag were adjusted or removed due to live stock updates.');
+        setStockAlertMessage(
+          'Some items in your bag were adjusted or removed due to live stock updates.'
+        );
         setTimeout(() => setStockAlertMessage(null), 5000);
       }
 
@@ -184,7 +211,9 @@ export default function App() {
         const nextQty = cur.quantity + qty;
         const nextBase = nextQty * conversionFactor;
         if (nextBase > currentStock) {
-          alert(`Cannot add more. Only ${currentStock} ${product.baseUnit || 'units'} available in stock.`);
+          alert(
+            `Cannot add more. Only ${currentStock} ${product.baseUnit || 'units'} available in stock.`
+          );
           return prev;
         }
         next = [...prev];
@@ -260,7 +289,9 @@ export default function App() {
   const handleRemoveItem = (productId: string, unitName: string) => {
     if (!shopId) return;
     setCartItems((prev) => {
-      const next = prev.filter((i) => !(i.productId === productId && i.unitName === unitName));
+      const next = prev.filter(
+        (i) => !(i.productId === productId && i.unitName === unitName)
+      );
       try {
         localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(next));
       } catch {
@@ -281,7 +312,6 @@ export default function App() {
   ) => {
     if (!shopId) throw new Error('Shop not initialized.');
     const result = await submitCheckoutOrder(shopId, cartItems, customer, deliveryFee);
-    const totalAmount = cartItems.reduce((s, i) => s + i.quantity * i.unitPrice, 0) + deliveryFee;
 
     // Clear cart
     setCartItems([]);
@@ -295,7 +325,7 @@ export default function App() {
     setConfirmedOrder({
       orderId: result.orderId,
       orderNumber: result.orderNumber,
-      totalAmount,
+      totalAmount: result.totalAmount,
     });
   };
 
@@ -321,10 +351,10 @@ export default function App() {
             <AlertTriangle className="w-6 h-6" />
           </div>
           <h2 className="text-xl font-bold text-slate-900">Connection Error</h2>
-          <p className="text-slate-600 text-sm">{initError}</p>
+          <p className="text-slate-600 text-sm leading-relaxed">{initError}</p>
           <button
             onClick={() => window.location.reload()}
-            className="bg-slate-900 hover:bg-slate-800 text-white font-medium px-5 py-2.5 rounded-xl text-sm transition-colors"
+            className="bg-slate-900 hover:bg-slate-800 text-white font-medium px-5 py-2.5 rounded-xl text-sm transition-colors cursor-pointer"
           >
             Retry Connection
           </button>
@@ -335,6 +365,19 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col selection:bg-emerald-600 selection:text-white">
+      {isOffline && (
+        <div className="bg-slate-900 text-white text-xs font-medium py-2 px-4 text-center flex items-center justify-center gap-2">
+          <WifiOff className="w-4 h-4 text-amber-400" />
+          <span>Offline mode active: Viewing cached catalog. Internet connection required to place orders.</span>
+        </div>
+      )}
+
+      {isFromCache && !isOffline && (
+        <div className="bg-emerald-50 text-emerald-800 text-xs py-1 px-4 text-center border-b border-emerald-100">
+          Viewing local cache — synchronizing with live CareMart store...
+        </div>
+      )}
+
       <Header
         meta={meta}
         searchQuery={searchQuery}
@@ -344,7 +387,7 @@ export default function App() {
       />
 
       {stockAlertMessage && (
-        <div className="bg-amber-500 text-white text-xs font-semibold py-2 px-4 text-center flex items-center justify-center gap-2">
+        <div className="bg-amber-500 text-white text-xs font-semibold py-2 px-4 text-center flex items-center justify-center gap-2 shadow-xs">
           <AlertTriangle className="w-4 h-4" />
           <span>{stockAlertMessage}</span>
         </div>
