@@ -1,14 +1,12 @@
 import {
   collection,
-  collectionGroup,
   doc,
-  getDocs,
-  limit,
+  getDoc,
   onSnapshot,
   query,
-  runTransaction,
   serverTimestamp,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { db } from './firebase';
 import type {
@@ -20,28 +18,30 @@ import type {
 
 export async function discoverShopId(): Promise<string> {
   try {
-    const cg = query(collectionGroup(db, 'storefrontCatalog'), limit(1));
-    const snap = await getDocs(cg);
-    if (!snap.empty) {
-      const data = snap.docs[0].data();
+    const setupDocRef = doc(db, 'appState', 'ownerSetup');
+    const setupSnap = await getDoc(setupDocRef);
+    if (setupSnap.exists()) {
+      const data = setupSnap.data();
+      if (data && typeof data.ownerUid === 'string' && data.ownerUid) {
+        return data.ownerUid;
+      }
+    }
+  } catch (err) {
+    console.warn('Could not read appState/ownerSetup:', err);
+  }
+
+  try {
+    const setupSnap2 = await getDoc(doc(db, 'appState', 'setupState'));
+    if (setupSnap2.exists()) {
+      const data = setupSnap2.data();
       if (data && typeof data.ownerUid === 'string' && data.ownerUid) {
         return data.ownerUid;
       }
     }
   } catch {
-    // fallback
+    // ignore
   }
 
-  try {
-    const shopsSnap = await getDocs(query(collection(db, 'shops'), limit(1)));
-    if (!shopsSnap.empty) {
-      return shopsSnap.docs[0].id;
-    }
-  } catch {
-    // fallback
-  }
-
-  // Fallback default test shopId if database is empty or offline
   return 'default_shop';
 }
 
@@ -61,6 +61,7 @@ export function subscribeStorefrontMeta(
       }
     },
     (err) => {
+      console.error('StorefrontMeta snapshot error:', err);
       if (onError) onError(err);
     }
   );
@@ -72,7 +73,7 @@ export function subscribeStorefrontCatalog(
   onError?: (err: Error) => void
 ): () => void {
   const catalogRef = collection(db, 'shops', shopId, 'storefrontCatalog');
-  const q = query(catalogRef, where('isActive', '==', true));
+  const q = query(catalogRef, where('ownerUid', '==', shopId), where('isActive', '==', true));
   return onSnapshot(
     q,
     (snap) => {
@@ -87,6 +88,7 @@ export function subscribeStorefrontCatalog(
       onCatalog(items);
     },
     (err) => {
+      console.error('StorefrontCatalog snapshot error:', err);
       if (onError) onError(err);
     }
   );
@@ -121,79 +123,45 @@ export async function submitCheckoutOrder(
   const orderRef = doc(collection(db, 'shops', shopId, 'websiteOrders'));
   const orderId = orderRef.id;
 
-  await runTransaction(db, async (transaction) => {
-    // 1. Re-read current stock for all items
-    const catalogSnaps = await Promise.all(
-      cartItems.map((item) => transaction.get(doc(db, 'shops', shopId, 'storefrontCatalog', item.productId)))
-    );
+  const batch = writeBatch(db);
 
-    for (let i = 0; i < cartItems.length; i += 1) {
-      const cartItem = cartItems[i];
-      const snap = catalogSnaps[i];
-      if (!snap.exists()) {
-        throw new Error(`Product "${cartItem.productName}" is no longer available.`);
-      }
-      const data = snap.data() as StorefrontCatalogItem;
-      const currentStock = Number(data.currentStock) || 0;
-      if (currentStock < cartItem.baseQuantity) {
-        throw new Error(
-          `Insufficient stock for "${cartItem.productName}". Available: ${currentStock} ${data.baseUnit || 'units'}, requested: ${cartItem.baseQuantity}.`
-        );
-      }
-    }
+  const orderHeader: Omit<WebsiteOrder, 'id'> = {
+    ownerUid: shopId,
+    shopId,
+    orderNumber,
+    customerName: customer.name.trim(),
+    customerPhone: customer.phone.trim(),
+    customerAddress: customer.address.trim(),
+    customerNotes: (customer.notes || '').trim(),
+    paymentMethod: 'Cash on Delivery',
+    status: 'Pending Confirmation',
+    itemCount: cartItems.length,
+    totalQuantity,
+    subtotal,
+    deliveryFee,
+    totalAmount,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
 
-    // 2. Decrement stock on storefrontCatalog
-    for (let i = 0; i < cartItems.length; i += 1) {
-      const cartItem = cartItems[i];
-      const snap = catalogSnaps[i];
-      const data = snap.data() as StorefrontCatalogItem;
-      const currentStock = Number(data.currentStock) || 0;
-      const nextStock = Math.max(0, currentStock - cartItem.baseQuantity);
+  batch.set(orderRef, orderHeader);
 
-      transaction.update(doc(db, 'shops', shopId, 'storefrontCatalog', cartItem.productId), {
-        currentStock: nextStock,
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    // 3. Create websiteOrder header document
-    const orderHeader: Omit<WebsiteOrder, 'id'> = {
-      ownerUid: shopId,
-      shopId,
-      orderNumber,
-      customerName: customer.name.trim(),
-      customerPhone: customer.phone.trim(),
-      customerAddress: customer.address.trim(),
-      customerNotes: (customer.notes || '').trim(),
-      paymentMethod: 'Cash on Delivery',
-      status: 'Pending Confirmation',
-      itemCount: cartItems.length,
-      totalQuantity,
-      subtotal,
-      deliveryFee,
-      totalAmount,
+  for (const item of cartItems) {
+    const itemRef = doc(collection(db, 'shops', shopId, 'websiteOrders', orderId, 'items'));
+    batch.set(itemRef, {
+      productId: item.productId,
+      productName: item.productName,
+      unitName: item.unitName,
+      conversionFactor: item.conversionFactor,
+      quantity: item.quantity,
+      baseQuantity: item.baseQuantity,
+      unitPrice: item.unitPrice,
+      lineTotal: item.quantity * item.unitPrice,
       createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    transaction.set(orderRef, orderHeader);
+    });
+  }
 
-    // 4. Create items subcollection documents: websiteOrders/{orderId}/items/{itemId}
-    for (let i = 0; i < cartItems.length; i += 1) {
-      const item = cartItems[i];
-      const itemRef = doc(collection(db, 'shops', shopId, 'websiteOrders', orderId, 'items'));
-      transaction.set(itemRef, {
-        productId: item.productId,
-        productName: item.productName,
-        unitName: item.unitName,
-        conversionFactor: item.conversionFactor,
-        quantity: item.quantity,
-        baseQuantity: item.baseQuantity,
-        unitPrice: item.unitPrice,
-        lineTotal: item.quantity * item.unitPrice,
-        createdAt: serverTimestamp(),
-      });
-    }
-  });
+  await batch.commit();
 
   return { orderId, orderNumber };
 }

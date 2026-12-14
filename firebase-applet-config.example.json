@@ -1,0 +1,12 @@
+{
+  "projectId": "your-project-id",
+  "appId": "your-app-id",
+  "apiKey": "your-api-key",
+  "authDomain": "your-project.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "your-project.appspot.com",
+  "messagingSenderId": "your-sender-id",
+  "measurementId": "",
+  "oAuthClientId": "",
+  "recaptchaSiteKey": ""
+}
