@@ -1,5 +1,5 @@
 import React from 'react';
-import { ShoppingBag, Search, Phone, MapPin, Store } from 'lucide-react';
+import { ShoppingBag, Search, Phone, Store } from 'lucide-react';
 import type { StorefrontMeta } from '../types/storefront';
 
 interface HeaderProps {

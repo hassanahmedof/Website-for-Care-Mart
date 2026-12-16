@@ -10,7 +10,7 @@ dotenv.config();
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-// Requirement 4: Require production server configuration without hardcoded fallbacks
+// Requirement: Require production server configuration without hardcoded fallbacks
 const PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
 const DATABASE_ID = (process.env.FIREBASE_DATABASE_ID || process.env.VITE_FIREBASE_DATABASE_ID || '').trim();
 const API_KEY = (process.env.VITE_FIREBASE_API_KEY || '').trim();
@@ -64,17 +64,7 @@ function checkRateLimit(ip: string): boolean {
 
 export function resetRateLimitsForTesting() {
   rateLimitMap.clear();
-  idempotencyCache.clear();
 }
-
-// In-memory idempotency cache: 10 minutes TTL
-interface CachedOrderResponse {
-  timestamp: number;
-  statusCode: number;
-  body: Record<string, unknown>;
-}
-const idempotencyCache = new Map<string, CachedOrderResponse>();
-const IDEMPOTENCY_TTL_MS = 10 * 60_000;
 
 interface CheckoutOrderItemInput {
   productId: string;
@@ -212,13 +202,14 @@ async function fetchAuthoritativeCatalog(shopId: string): Promise<Map<string, Au
 }
 
 /**
- * Authoritatively retrieves storefront meta
+ * Requirement 1: Authoritatively retrieves storefront meta. Fails if fetch fails (no deliveryFee: 0 fallback).
  */
 async function fetchAuthoritativeMeta(shopId: string): Promise<AuthoritativeStorefrontMeta> {
   const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/shops/${shopId}/storefront/meta?key=${API_KEY}`;
   const response = await fetch(url);
   if (!response.ok) {
-    return { deliveryFee: 0, shopName: 'CareMart Storefront' };
+    const errText = await response.text();
+    throw new Error(`Failed to fetch storefront metadata: ${response.status} ${errText}`);
   }
   const data = (await response.json()) as { fields?: Record<string, any> };
   const f = data.fields || {};
@@ -254,16 +245,7 @@ export function createCheckoutApp() {
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
     const { shopId, idempotencyKey, customer, items } = req.body || {};
 
-    // 1. Idempotency Key check: Return cached response immediately on replay
-    if (idempotencyKey && typeof idempotencyKey === 'string') {
-      const cached = idempotencyCache.get(idempotencyKey);
-      if (cached && Date.now() - cached.timestamp < IDEMPOTENCY_TTL_MS) {
-        res.status(cached.statusCode).json(cached.body);
-        return;
-      }
-    }
-
-    // 2. Rate Limiting for new checkout requests
+    // 1. Rate Limiting for new checkout requests
     if (!checkRateLimit(clientIp)) {
       res.status(429).json({
         error: 'Too many checkout requests. Please wait a minute before trying again.',
@@ -271,9 +253,14 @@ export function createCheckoutApp() {
       return;
     }
 
-    // 3. Requirement 2: Strict shopId validation against configured VITE_PUBLIC_SHOP_ID
+    // 2. Strict shopId validation against configured VITE_PUBLIC_SHOP_ID
     if (!shopId || typeof shopId !== 'string' || shopId !== CONFIGURED_SHOP_ID) {
       res.status(403).json({ error: 'Forbidden: Invalid or unauthorized shop identifier.' });
+      return;
+    }
+
+    if (!idempotencyKey || typeof idempotencyKey !== 'string' || idempotencyKey.trim().length < 8) {
+      res.status(400).json({ error: 'Valid idempotencyKey is required.' });
       return;
     }
 
@@ -329,176 +316,197 @@ export function createCheckoutApp() {
       }
     }
 
+    if (!adminDb) {
+      res.status(503).json({
+        error: 'Service temporarily unavailable: Firestore database connection is not established.',
+      });
+      return;
+    }
+
+    const cleanedIdempotencyKey = idempotencyKey.trim();
+    const idempotencyDocRef = adminDb
+      .collection('shops')
+      .doc(CONFIGURED_SHOP_ID)
+      .collection('checkoutIdempotency')
+      .doc(cleanedIdempotencyKey);
+
     try {
-      // 4. Authoritative Catalog & Stock Recalculation
-      const [catalogMap, storefrontMeta] = await Promise.all([
-        fetchAuthoritativeCatalog(CONFIGURED_SHOP_ID),
-        fetchAuthoritativeMeta(CONFIGURED_SHOP_ID),
-      ]);
-
-      let subtotal = 0;
-      let totalQuantity = 0;
-      const validatedLines: Array<{
-        productId: string;
-        productName: string;
-        unitName: string;
-        conversionFactor: number;
-        quantity: number;
-        baseQuantity: number;
-        unitPrice: number;
-        lineTotal: number;
-      }> = [];
-
-      for (const cartItem of cartItems) {
-        const prod = catalogMap.get(cartItem.productId);
-        if (!prod || !prod.isActive) {
-          res.status(400).json({
-            error: `Product "${cartItem.productId}" is not currently available for purchase.`,
-          });
-          return;
-        }
-
-        let unitPrice = 0;
-        let conversionFactor = 1;
-
-        if (cartItem.unitName === prod.unit) {
-          unitPrice = prod.salePrice;
-          conversionFactor = 1;
-        } else {
-          const pkg = prod.packagingUnits.find(
-            (u) => u.unitName.toLowerCase() === cartItem.unitName.toLowerCase() && u.allowSale
-          );
-          if (!pkg) {
-            res.status(400).json({
-              error: `Unit option "${cartItem.unitName}" is not available for ${prod.name}.`,
-            });
-            return;
+      // Execute transaction for persistent idempotency and order persistence (Requirement 2)
+      const result = await adminDb.runTransaction(async (transaction) => {
+        // 1. Check if idempotency record already exists
+        const idempotencySnap = await transaction.get(idempotencyDocRef);
+        if (idempotencySnap.exists) {
+          const cachedData = idempotencySnap.data();
+          if (cachedData && cachedData.responseBody) {
+            return { cached: true, responseBody: cachedData.responseBody };
           }
-          unitPrice = pkg.salePrice;
-          conversionFactor = pkg.conversionQty;
         }
 
-        const baseQtyNeeded = cartItem.quantity * conversionFactor;
-        if (baseQtyNeeded > prod.currentStock) {
-          res.status(400).json({
-            error: `Insufficient stock for "${prod.name}". Available: ${prod.currentStock} ${prod.baseUnit || prod.unit}, requested: ${baseQtyNeeded}.`,
+        // 2. Fetch authoritative catalog and metadata (Requirement 1: fails if meta fetch fails)
+        const [catalogMap, storefrontMeta] = await Promise.all([
+          fetchAuthoritativeCatalog(CONFIGURED_SHOP_ID),
+          fetchAuthoritativeMeta(CONFIGURED_SHOP_ID),
+        ]);
+
+        let subtotal = 0;
+        let totalQuantity = 0;
+        const validatedLines: Array<{
+          productId: string;
+          productName: string;
+          unitName: string;
+          conversionFactor: number;
+          quantity: number;
+          baseQuantity: number;
+          unitPrice: number;
+          lineTotal: number;
+        }> = [];
+
+        for (const cartItem of cartItems) {
+          const prod = catalogMap.get(cartItem.productId);
+          if (!prod || !prod.isActive) {
+            throw new Error(`PRODUCT_UNAVAILABLE:${cartItem.productId}`);
+          }
+
+          let unitPrice = 0;
+          let conversionFactor = 1;
+
+          if (cartItem.unitName === prod.unit) {
+            unitPrice = prod.salePrice;
+            conversionFactor = 1;
+          } else {
+            const pkg = prod.packagingUnits.find(
+              (u) => u.unitName.toLowerCase() === cartItem.unitName.toLowerCase() && u.allowSale
+            );
+            if (!pkg) {
+              throw new Error(`UNIT_UNAVAILABLE:${cartItem.unitName}:${prod.name}`);
+            }
+            unitPrice = pkg.salePrice;
+            conversionFactor = pkg.conversionQty;
+          }
+
+          const baseQtyNeeded = cartItem.quantity * conversionFactor;
+          if (baseQtyNeeded > prod.currentStock) {
+            throw new Error(`INSUFFICIENT_STOCK:${prod.name}:${prod.currentStock}:${baseQtyNeeded}`);
+          }
+
+          const lineTotal = cartItem.quantity * unitPrice;
+          subtotal += lineTotal;
+          // Requirement 3: calculate totalQuantity using baseQtyNeeded rather than customer quantity
+          totalQuantity += baseQtyNeeded;
+
+          // Requirement 4: use authoritative catalog productId when available (prod.productId || prod.id)
+          const authoritativeProductId = (prod.productId || prod.id || cartItem.productId).trim();
+
+          validatedLines.push({
+            productId: authoritativeProductId,
+            productName: prod.name,
+            unitName: cartItem.unitName,
+            conversionFactor,
+            quantity: cartItem.quantity,
+            baseQuantity: baseQtyNeeded,
+            unitPrice,
+            lineTotal,
           });
-          return;
         }
 
-        const lineTotal = cartItem.quantity * unitPrice;
-        subtotal += lineTotal;
-        totalQuantity += cartItem.quantity;
+        // Delivery fee recalculation
+        let deliveryFee = storefrontMeta.deliveryFee || 0;
+        if (
+          storefrontMeta.freeDeliveryThreshold &&
+          subtotal >= storefrontMeta.freeDeliveryThreshold
+        ) {
+          deliveryFee = 0;
+        }
+        const totalAmount = subtotal + deliveryFee;
 
-        validatedLines.push({
-          productId: prod.id,
-          productName: prod.name,
-          unitName: cartItem.unitName,
-          conversionFactor,
-          quantity: cartItem.quantity,
-          baseQuantity: baseQtyNeeded,
-          unitPrice,
-          lineTotal,
-        });
-      }
+        // Generate Order Number & ID
+        const now = new Date();
+        const yy = String(now.getFullYear()).slice(-2);
+        const mm = String(now.getMonth() + 1).padStart(2, '0');
+        const dd = String(now.getDate()).padStart(2, '0');
+        const rand = Math.floor(1000 + Math.random() * 9000);
+        const orderNumber = `WEB-${yy}${mm}${dd}-${rand}`;
+        const orderId = `ord_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
 
-      // Delivery fee recalculation
-      let deliveryFee = storefrontMeta.deliveryFee || 0;
-      if (
-        storefrontMeta.freeDeliveryThreshold &&
-        subtotal >= storefrontMeta.freeDeliveryThreshold
-      ) {
-        deliveryFee = 0;
-      }
-      const totalAmount = subtotal + deliveryFee;
-
-      // 5. Generate unique Order Number & ID
-      const now = new Date();
-      const yy = String(now.getFullYear()).slice(-2);
-      const mm = String(now.getMonth() + 1).padStart(2, '0');
-      const dd = String(now.getDate()).padStart(2, '0');
-      const rand = Math.floor(1000 + Math.random() * 9000);
-      const orderNumber = `WEB-${yy}${mm}${dd}-${rand}`;
-      const orderId = `ord_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-
-      const orderHeader = {
-        id: orderId,
-        ownerUid: CONFIGURED_SHOP_ID,
-        shopId: CONFIGURED_SHOP_ID,
-        orderNumber,
-        customerName: name,
-        customerPhone: phone,
-        customerAddress: address,
-        customerNotes: notes,
-        paymentMethod: 'Cash on Delivery',
-        status: 'Pending Confirmation',
-        itemCount: validatedLines.length,
-        totalQuantity,
-        subtotal,
-        deliveryFee,
-        totalAmount,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-
-      // 6. Requirements 1 & 5: Strict persistence verification & HTTP 503 on write failure (no preview ledger fallback)
-      if (!adminDb) {
-        res.status(503).json({
-          error: 'Service temporarily unavailable: Firestore database connection is not established.',
-        });
-        return;
-      }
-
-      try {
-        const batch = adminDb.batch();
-        const orderDocRef = adminDb.collection('shops').doc(CONFIGURED_SHOP_ID).collection('websiteOrders').doc(orderId);
-        batch.set(orderDocRef, {
-          ...orderHeader,
+        const orderHeader = {
+          id: orderId,
+          ownerUid: CONFIGURED_SHOP_ID,
+          shopId: CONFIGURED_SHOP_ID,
+          orderNumber,
+          customerName: name,
+          customerPhone: phone,
+          customerAddress: address,
+          customerNotes: notes,
+          paymentMethod: 'Cash on Delivery',
+          status: 'Pending Confirmation',
+          itemCount: validatedLines.length,
+          totalQuantity,
+          subtotal,
+          deliveryFee,
+          totalAmount,
           createdAt: FieldValue.serverTimestamp(),
           updatedAt: FieldValue.serverTimestamp(),
-        });
+        };
+
+        const orderDocRef = adminDb!.collection('shops').doc(CONFIGURED_SHOP_ID).collection('websiteOrders').doc(orderId);
+        transaction.set(orderDocRef, orderHeader);
 
         for (const line of validatedLines) {
           const lineRef = orderDocRef.collection('items').doc();
-          batch.set(lineRef, {
+          transaction.set(lineRef, {
             ...line,
             createdAt: FieldValue.serverTimestamp(),
           });
         }
 
-        await batch.commit();
-      } catch (dbErr: any) {
-        console.error('[Server Checkout] Critical Firestore batch write failure:', dbErr);
+        const successResponse = {
+          success: true,
+          orderId,
+          orderNumber,
+          itemCount: validatedLines.length,
+          subtotal,
+          deliveryFee,
+          totalAmount,
+        };
+
+        // Save persistent idempotency record within transaction
+        transaction.set(idempotencyDocRef, {
+          createdAt: FieldValue.serverTimestamp(),
+          responseBody: successResponse,
+        });
+
+        return { cached: false, responseBody: successResponse };
+      });
+
+      res.status(200).json(result.responseBody);
+    } catch (err: any) {
+      const errMessage = err instanceof Error ? err.message : String(err);
+      if (errMessage.startsWith('PRODUCT_UNAVAILABLE:')) {
+        const prodId = errMessage.split(':')[1];
+        res.status(400).json({ error: `Product "${prodId}" is not currently available for purchase.` });
+        return;
+      }
+      if (errMessage.startsWith('UNIT_UNAVAILABLE:')) {
+        const [, unitName, prodName] = errMessage.split(':');
+        res.status(400).json({ error: `Unit option "${unitName}" is not available for ${prodName}.` });
+        return;
+      }
+      if (errMessage.startsWith('INSUFFICIENT_STOCK:')) {
+        const [, prodName, currentStock] = errMessage.split(':');
+        res.status(400).json({ error: `Insufficient stock for "${prodName}". Available: ${currentStock}.` });
+        return;
+      }
+      if (errMessage.includes('Failed to fetch storefront metadata') || errMessage.includes('Failed to query authoritative catalog')) {
+        console.error('[Server Checkout] Storefront metadata or catalog unreachable:', err);
         res.status(503).json({
-          error: 'Order could not be confirmed at this time due to a database error. Please try again later.',
+          error: 'Service temporarily unavailable: Unable to verify storefront catalog or pricing metadata.',
         });
         return;
       }
 
-      const successResponse = {
-        success: true,
-        orderId,
-        orderNumber,
-        itemCount: validatedLines.length,
-        subtotal,
-        deliveryFee,
-        totalAmount,
-      };
-
-      // Cache for idempotency
-      if (idempotencyKey && typeof idempotencyKey === 'string') {
-        idempotencyCache.set(idempotencyKey, {
-          timestamp: Date.now(),
-          statusCode: 200,
-          body: successResponse,
-        });
-      }
-
-      res.status(200).json(successResponse);
-    } catch (err) {
-      console.error('[Server Checkout] Error processing order:', err);
-      res.status(500).json({
-        error: err instanceof Error ? err.message : 'An unexpected error occurred while placing your order.',
+      console.error('[Server Checkout] Critical transaction or database write failure:', err);
+      res.status(503).json({
+        error: 'Order could not be confirmed at this time due to a database error. Please try again later.',
       });
     }
   });

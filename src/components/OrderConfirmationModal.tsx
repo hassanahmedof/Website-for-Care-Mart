@@ -1,5 +1,5 @@
 import React from 'react';
-import { CheckCircle2, ShoppingBag, ArrowRight, Phone, Store } from 'lucide-react';
+import { CheckCircle2, ArrowRight, Phone } from 'lucide-react';
 import type { StorefrontMeta } from '../types/storefront';
 
 interface OrderConfirmationModalProps {

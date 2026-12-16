@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, ShieldCheck, MapPin, Phone, User, FileText, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
+import { X, MapPin, Phone, User, FileText, CheckCircle2, AlertCircle, Loader2 } from 'lucide-react';
 import type { CartItem, StorefrontMeta } from '../types/storefront';
 
 interface CheckoutModalProps {
