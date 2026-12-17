@@ -88,6 +88,7 @@ interface CatalogPackagingUnit {
 
 interface AuthoritativeCatalogItem {
   id: string;
+  ownerUid: string;
   productId: string;
   name: string;
   category: string;
@@ -106,106 +107,93 @@ interface AuthoritativeStorefrontMeta {
   shopName: string;
 }
 
-/**
- * Authoritatively retrieves catalog items from Firestore via REST structuredQuery
- * enforcing isActive == true and ownerUid == shopId constraints.
- */
-async function fetchAuthoritativeCatalog(shopId: string): Promise<Map<string, AuthoritativeCatalogItem>> {
-  const catalogMap = new Map<string, AuthoritativeCatalogItem>();
-
-  const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/shops/${shopId}:runQuery?key=${API_KEY}`;
-  const requestBody = {
-    structuredQuery: {
-      from: [{ collectionId: 'storefrontCatalog' }],
-      where: {
-        compositeFilter: {
-          op: 'AND',
-          filters: [
-            {
-              fieldFilter: {
-                field: { fieldPath: 'ownerUid' },
-                op: 'EQUAL',
-                value: { stringValue: shopId },
-              },
-            },
-            {
-              fieldFilter: {
-                field: { fieldPath: 'isActive' },
-                op: 'EQUAL',
-                value: { booleanValue: true },
-              },
-            },
-          ],
-        },
-      },
-    },
-  };
-
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(requestBody),
-  });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Failed to query authoritative catalog: ${response.status} ${errText}`);
-  }
-
-  const results = (await response.json()) as Array<{
-    document?: {
-      name: string;
-      fields?: Record<string, any>;
-    };
-  }>;
-
-  for (const entry of results) {
-    if (!entry.document || !entry.document.fields) continue;
-    const f = entry.document.fields;
-    const docPath = entry.document.name;
-    const docId = docPath.split('/').pop() || '';
-
-    const packagingUnits: CatalogPackagingUnit[] = [];
-    if (f.packagingUnits?.arrayValue?.values) {
-      for (const v of f.packagingUnits.arrayValue.values) {
-        if (v.mapValue?.fields) {
-          const pf = v.mapValue.fields;
-          packagingUnits.push({
-            unitName: String(pf.unitName?.stringValue || '').trim(),
-            conversionQty: Math.max(1, Number(pf.conversionQty?.integerValue || pf.conversionQty?.doubleValue || 1)),
-            allowSale: Boolean(pf.allowSale?.booleanValue),
-            salePrice: Math.max(0, Number(pf.salePrice?.integerValue || pf.salePrice?.doubleValue || 0)),
-          });
-        }
+function parseCatalogDocument(docId: string, f: Record<string, any>): AuthoritativeCatalogItem {
+  const packagingUnits: CatalogPackagingUnit[] = [];
+  if (f.packagingUnits?.arrayValue?.values) {
+    for (const v of f.packagingUnits.arrayValue.values) {
+      if (v.mapValue?.fields) {
+        const pf = v.mapValue.fields;
+        packagingUnits.push({
+          unitName: String(pf.unitName?.stringValue || '').trim(),
+          conversionQty: Math.max(1, Number(pf.conversionQty?.integerValue || pf.conversionQty?.doubleValue || 1)),
+          allowSale: Boolean(pf.allowSale?.booleanValue),
+          salePrice: Math.max(0, Number(pf.salePrice?.integerValue || pf.salePrice?.doubleValue || 0)),
+        });
       }
     }
-
-    const item: AuthoritativeCatalogItem = {
-      id: docId,
-      productId: String(f.productId?.stringValue || docId),
-      name: String(f.name?.stringValue || 'Unnamed Item'),
-      category: String(f.category?.stringValue || 'General'),
-      brand: String(f.brand?.stringValue || ''),
-      salePrice: Math.max(0, Number(f.salePrice?.integerValue || f.salePrice?.doubleValue || 0)),
-      currentStock: Math.max(0, Number(f.currentStock?.integerValue || f.currentStock?.doubleValue || 0)),
-      unit: String(f.unit?.stringValue || 'Piece'),
-      baseUnit: String(f.baseUnit?.stringValue || f.unit?.stringValue || 'Piece'),
-      packagingUnits,
-      isActive: Boolean(f.isActive?.booleanValue),
-    };
-
-    catalogMap.set(item.id, item);
-    catalogMap.set(item.productId, item);
   }
+
+  return {
+    id: docId,
+    ownerUid: String(f.ownerUid?.stringValue || '').trim(),
+    productId: String(f.productId?.stringValue || docId).trim(),
+    name: String(f.name?.stringValue || 'Unnamed Item'),
+    category: String(f.category?.stringValue || 'General'),
+    brand: String(f.brand?.stringValue || ''),
+    salePrice: Math.max(0, Number(f.salePrice?.integerValue || f.salePrice?.doubleValue || 0)),
+    currentStock: Math.max(0, Number(f.currentStock?.integerValue || f.currentStock?.doubleValue || 0)),
+    unit: String(f.unit?.stringValue || 'Piece'),
+    baseUnit: String(f.baseUnit?.stringValue || f.unit?.stringValue || 'Piece'),
+    packagingUnits,
+    isActive: Boolean(f.isActive?.booleanValue),
+  };
+}
+
+/**
+ * Targeted single-document fetches for only the unique ordered productIds
+ * at `shops/{shopId}/storefrontCatalog/{productId}` (no full-collection scan).
+ */
+async function fetchAuthoritativeCatalogItems(
+  shopId: string,
+  productIds: string[]
+): Promise<Map<string, AuthoritativeCatalogItem>> {
+  const catalogMap = new Map<string, AuthoritativeCatalogItem>();
+  const uniqueIds = Array.from(new Set(productIds));
+  const keyQuery = API_KEY ? `?key=${encodeURIComponent(API_KEY)}` : '';
+
+  await Promise.all(
+    uniqueIds.map(async (requestedId) => {
+      const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/shops/${shopId}/storefrontCatalog/${encodeURIComponent(requestedId)}${keyQuery}`;
+      const response = await fetch(url);
+
+      if (response.status === 404) {
+        return;
+      }
+
+      if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(`Failed to fetch authoritative catalog item "${requestedId}": ${response.status} ${errText}`);
+      }
+
+      const docJson = (await response.json()) as {
+        name?: string;
+        fields?: Record<string, any>;
+      };
+
+      if (!docJson.fields) {
+        return;
+      }
+
+      const docId = docJson.name ? docJson.name.split('/').pop() || requestedId : requestedId;
+      const item = parseCatalogDocument(docId, docJson.fields);
+
+      // Strictly enforce ownerUid and isActive constraints
+      if (item.ownerUid === shopId && item.isActive) {
+        catalogMap.set(requestedId, item);
+        catalogMap.set(item.id, item);
+      }
+    })
+  );
 
   return catalogMap;
 }
 
 /**
- * Requirement 1: Authoritatively retrieves storefront meta. Fails if fetch fails (no deliveryFee: 0 fallback).
+ * Authoritatively retrieves storefront meta. Fails if fetch fails (no deliveryFee: 0 fallback).
  */
 async function fetchAuthoritativeMeta(shopId: string): Promise<AuthoritativeStorefrontMeta> {
-  const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/shops/${shopId}/storefront/meta?key=${API_KEY}`;
+  const keyQuery = API_KEY ? `?key=${encodeURIComponent(API_KEY)}` : '';
+  const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/shops/${shopId}/storefront/meta${keyQuery}`;
   const response = await fetch(url);
   if (!response.ok) {
     const errText = await response.text();
@@ -222,7 +210,12 @@ async function fetchAuthoritativeMeta(shopId: string): Promise<AuthoritativeStor
   };
 }
 
-export function createCheckoutApp() {
+export interface CheckoutAppOptions {
+  db?: Firestore | null;
+}
+
+export function createCheckoutApp(options?: CheckoutAppOptions) {
+  const db = options && 'db' in options ? options.db : adminDb;
   const app = express();
 
   app.use(express.json({ limit: '64kb' }));
@@ -302,7 +295,7 @@ export function createCheckoutApp() {
     }
 
     for (const item of cartItems) {
-      if (!item.productId || typeof item.productId !== 'string') {
+      if (!item.productId || typeof item.productId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(item.productId)) {
         res.status(400).json({ error: 'Each line item must have a valid productId.' });
         return;
       }
@@ -316,7 +309,7 @@ export function createCheckoutApp() {
       }
     }
 
-    if (!adminDb) {
+    if (!db) {
       res.status(503).json({
         error: 'Service temporarily unavailable: Firestore database connection is not established.',
       });
@@ -324,15 +317,15 @@ export function createCheckoutApp() {
     }
 
     const cleanedIdempotencyKey = idempotencyKey.trim();
-    const idempotencyDocRef = adminDb
+    const idempotencyDocRef = db
       .collection('shops')
       .doc(CONFIGURED_SHOP_ID)
       .collection('checkoutIdempotency')
       .doc(cleanedIdempotencyKey);
 
     try {
-      // Execute transaction for persistent idempotency and order persistence (Requirement 2)
-      const result = await adminDb.runTransaction(async (transaction) => {
+      // Execute transaction for persistent idempotency and order persistence
+      const result = await db.runTransaction(async (transaction) => {
         // 1. Check if idempotency record already exists
         const idempotencySnap = await transaction.get(idempotencyDocRef);
         if (idempotencySnap.exists) {
@@ -342,15 +335,18 @@ export function createCheckoutApp() {
           }
         }
 
-        // 2. Fetch authoritative catalog and metadata (Requirement 1: fails if meta fetch fails)
+        // 2. Targeted document fetches for only unique ordered productIds + storefront/meta
+        const orderedProductIds = cartItems.map((item) => item.productId);
         const [catalogMap, storefrontMeta] = await Promise.all([
-          fetchAuthoritativeCatalog(CONFIGURED_SHOP_ID),
+          fetchAuthoritativeCatalogItems(CONFIGURED_SHOP_ID, orderedProductIds),
           fetchAuthoritativeMeta(CONFIGURED_SHOP_ID),
         ]);
 
         let subtotal = 0;
         let totalQuantity = 0;
+        const requestedBaseByProduct = new Map<string, number>();
         const validatedLines: Array<{
+          ownerUid: string;
           productId: string;
           productName: string;
           unitName: string;
@@ -363,7 +359,7 @@ export function createCheckoutApp() {
 
         for (const cartItem of cartItems) {
           const prod = catalogMap.get(cartItem.productId);
-          if (!prod || !prod.isActive) {
+          if (!prod || prod.ownerUid !== CONFIGURED_SHOP_ID || !prod.isActive) {
             throw new Error(`PRODUCT_UNAVAILABLE:${cartItem.productId}`);
           }
 
@@ -385,19 +381,22 @@ export function createCheckoutApp() {
           }
 
           const baseQtyNeeded = cartItem.quantity * conversionFactor;
-          if (baseQtyNeeded > prod.currentStock) {
-            throw new Error(`INSUFFICIENT_STOCK:${prod.name}:${prod.currentStock}:${baseQtyNeeded}`);
+          const cumulativeBase = (requestedBaseByProduct.get(prod.id) || 0) + baseQtyNeeded;
+          if (cumulativeBase > prod.currentStock) {
+            throw new Error(`INSUFFICIENT_STOCK:${prod.name}:${prod.currentStock}:${cumulativeBase}`);
           }
+          requestedBaseByProduct.set(prod.id, cumulativeBase);
 
           const lineTotal = cartItem.quantity * unitPrice;
           subtotal += lineTotal;
-          // Requirement 3: calculate totalQuantity using baseQtyNeeded rather than customer quantity
+          // Calculate totalQuantity using baseQtyNeeded for Shop Management inventory compatibility
           totalQuantity += baseQtyNeeded;
 
-          // Requirement 4: use authoritative catalog productId when available (prod.productId || prod.id)
+          // Use authoritative catalog productId when available
           const authoritativeProductId = (prod.productId || prod.id || cartItem.productId).trim();
 
           validatedLines.push({
+            ownerUid: CONFIGURED_SHOP_ID,
             productId: authoritativeProductId,
             productName: prod.name,
             unitName: cartItem.unitName,
@@ -448,13 +447,14 @@ export function createCheckoutApp() {
           updatedAt: FieldValue.serverTimestamp(),
         };
 
-        const orderDocRef = adminDb!.collection('shops').doc(CONFIGURED_SHOP_ID).collection('websiteOrders').doc(orderId);
+        const orderDocRef = db.collection('shops').doc(CONFIGURED_SHOP_ID).collection('websiteOrders').doc(orderId);
         transaction.set(orderDocRef, orderHeader);
 
         for (const line of validatedLines) {
           const lineRef = orderDocRef.collection('items').doc();
           transaction.set(lineRef, {
             ...line,
+            ownerUid: CONFIGURED_SHOP_ID,
             createdAt: FieldValue.serverTimestamp(),
           });
         }
@@ -496,7 +496,7 @@ export function createCheckoutApp() {
         res.status(400).json({ error: `Insufficient stock for "${prodName}". Available: ${currentStock}.` });
         return;
       }
-      if (errMessage.includes('Failed to fetch storefront metadata') || errMessage.includes('Failed to query authoritative catalog')) {
+      if (errMessage.includes('Failed to fetch storefront metadata') || errMessage.includes('Failed to fetch authoritative catalog item')) {
         console.error('[Server Checkout] Storefront metadata or catalog unreachable:', err);
         res.status(503).json({
           error: 'Service temporarily unavailable: Unable to verify storefront catalog or pricing metadata.',
