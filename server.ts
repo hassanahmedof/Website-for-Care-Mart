@@ -2,8 +2,7 @@ import express, { type Request, type Response } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
-import { getApps, initializeApp, type App } from 'firebase-admin/app';
-import { getFirestore, FieldValue, type Firestore } from 'firebase-admin/firestore';
+import crypto from 'crypto';
 
 dotenv.config();
 
@@ -28,23 +27,6 @@ if (!CONFIGURED_SHOP_ID) {
   throw new Error('Fatal Startup Error: VITE_PUBLIC_SHOP_ID environment variable is missing.');
 }
 
-// Initialize Firebase Admin SDK
-let adminDb: Firestore | null = null;
-try {
-  let app: App;
-  const existingApps = getApps();
-  if (!existingApps.length) {
-    app = initializeApp({
-      projectId: PROJECT_ID,
-    });
-  } else {
-    app = existingApps[0]!;
-  }
-  adminDb = getFirestore(app, DATABASE_ID);
-} catch (err) {
-  console.error('[Server] Fatal Admin SDK initialization error:', err);
-}
-
 // In-memory rate limiting: max 5 requests per 60s per IP
 const rateLimitMap = new Map<string, number[]>();
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -64,6 +46,40 @@ function checkRateLimit(ip: string): boolean {
 
 export function resetRateLimitsForTesting() {
   rateLimitMap.clear();
+}
+
+export interface CheckoutSuccessResponse {
+  success: true;
+  orderId: string;
+  orderNumber: string;
+  itemCount: number;
+  subtotal: number;
+  deliveryFee: number;
+  totalAmount: number;
+}
+
+// Bounded in-memory idempotency cache + in-flight coalescing
+// Combined with deterministic orderId + `currentDocument: { exists: false }` on commit
+const MAX_IDEMPOTENCY_CACHE_SIZE = 2000;
+const idempotencyResponseCache = new Map<string, CheckoutSuccessResponse>();
+const inFlightIdempotencyMap = new Map<
+  string,
+  Promise<{ status: number; body: CheckoutSuccessResponse | { error: string } }>
+>();
+
+function setCachedIdempotencyResponse(key: string, response: CheckoutSuccessResponse) {
+  if (idempotencyResponseCache.size >= MAX_IDEMPOTENCY_CACHE_SIZE) {
+    const oldestKey = idempotencyResponseCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      idempotencyResponseCache.delete(oldestKey);
+    }
+  }
+  idempotencyResponseCache.set(key, response);
+}
+
+export function resetIdempotencyCacheForTesting() {
+  idempotencyResponseCache.clear();
+  inFlightIdempotencyMap.clear();
 }
 
 interface CheckoutOrderItemInput {
@@ -105,6 +121,36 @@ interface AuthoritativeStorefrontMeta {
   deliveryFee: number;
   freeDeliveryThreshold?: number;
   shopName: string;
+}
+
+interface ValidatedOrderLine {
+  ownerUid: string;
+  shopId: string;
+  productId: string;
+  productName: string;
+  unitName: string;
+  conversionFactor: number;
+  quantity: number;
+  baseQuantity: number;
+  unitPrice: number;
+  lineTotal: number;
+}
+
+type FirestoreRestValue =
+  | { stringValue: string }
+  | { integerValue: string }
+  | { doubleValue: number }
+  | { booleanValue: boolean };
+
+function toFirestoreString(val: string): FirestoreRestValue {
+  return { stringValue: val };
+}
+
+function toFirestoreNumber(val: number): FirestoreRestValue {
+  if (Number.isInteger(val)) {
+    return { integerValue: String(val) };
+  }
+  return { doubleValue: val };
 }
 
 function parseCatalogDocument(docId: string, f: Record<string, any>): AuthoritativeCatalogItem {
@@ -210,12 +256,110 @@ async function fetchAuthoritativeMeta(shopId: string): Promise<AuthoritativeStor
   };
 }
 
-export interface CheckoutAppOptions {
-  db?: Firestore | null;
+class OrderAlreadyExistsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'OrderAlreadyExistsError';
+  }
 }
 
-export function createCheckoutApp(options?: CheckoutAppOptions) {
-  const db = options && 'db' in options ? options.db : adminDb;
+/**
+ * Atomically writes `shops/{shopId}/websiteOrders/{orderId}` and
+ * `shops/{shopId}/websiteOrders/{orderId}/items/{itemId}` in a single Firestore
+ * REST API `documents:commit` batch using the project's public Firebase API key
+ * (enforced by Shop-Management-System's Firestore security rules, no Admin SDK required).
+ */
+async function commitOrderViaFirestoreRest(params: {
+  shopId: string;
+  orderId: string;
+  orderNumber: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress: string;
+  customerNotes: string;
+  totalQuantity: number;
+  subtotal: number;
+  deliveryFee: number;
+  totalAmount: number;
+  validatedLines: ValidatedOrderLine[];
+}): Promise<void> {
+  if (!API_KEY) {
+    throw new Error('Firebase API key (VITE_FIREBASE_API_KEY) is missing.');
+  }
+
+  const commitUrl = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents:commit?key=${encodeURIComponent(API_KEY)}`;
+  const orderDocName = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/shops/${params.shopId}/websiteOrders/${params.orderId}`;
+
+  const writes = [
+    {
+      update: {
+        name: orderDocName,
+        fields: {
+          ownerUid: toFirestoreString(params.shopId),
+          shopId: toFirestoreString(params.shopId),
+          orderNumber: toFirestoreString(params.orderNumber),
+          customerName: toFirestoreString(params.customerName),
+          customerPhone: toFirestoreString(params.customerPhone),
+          customerAddress: toFirestoreString(params.customerAddress),
+          customerNotes: toFirestoreString(params.customerNotes),
+          paymentMethod: toFirestoreString('Cash on Delivery'),
+          status: toFirestoreString('Pending Confirmation'),
+          itemCount: toFirestoreNumber(params.validatedLines.length),
+          totalQuantity: toFirestoreNumber(params.totalQuantity),
+          subtotal: toFirestoreNumber(params.subtotal),
+          deliveryFee: toFirestoreNumber(params.deliveryFee),
+          totalAmount: toFirestoreNumber(params.totalAmount),
+        },
+      },
+      updateTransforms: [
+        { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+        { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+      ],
+      currentDocument: { exists: false },
+    },
+    ...params.validatedLines.map((line, index) => ({
+      update: {
+        name: `${orderDocName}/items/${params.orderId}_item_${index}`,
+        fields: {
+          ownerUid: toFirestoreString(params.shopId),
+          shopId: toFirestoreString(params.shopId),
+          orderId: toFirestoreString(params.orderId),
+          productId: toFirestoreString(line.productId),
+          productName: toFirestoreString(line.productName),
+          unitName: toFirestoreString(line.unitName),
+          conversionFactor: toFirestoreNumber(line.conversionFactor),
+          quantity: toFirestoreNumber(line.quantity),
+          baseQuantity: toFirestoreNumber(line.baseQuantity),
+          unitPrice: toFirestoreNumber(line.unitPrice),
+          lineTotal: toFirestoreNumber(line.lineTotal),
+        },
+      },
+      updateTransforms: [
+        { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+      ],
+      currentDocument: { exists: false },
+    })),
+  ];
+
+  const response = await fetch(commitUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ writes }),
+  });
+
+  if (!response.ok) {
+    const rawErrText = await response.text();
+    const compactErrText = rawErrText.replace(/\s+/g, ' ').trim();
+    if (response.status === 409 || compactErrText.includes('ALREADY_EXISTS')) {
+      throw new OrderAlreadyExistsError('Order with this idempotency key already exists.');
+    }
+    throw new Error(`Firestore REST commit failed (${response.status}): ${compactErrText}`);
+  }
+}
+
+export function createCheckoutApp() {
   const app = express();
 
   app.use(express.json({ limit: '64kb' }));
@@ -309,33 +453,30 @@ export function createCheckoutApp(options?: CheckoutAppOptions) {
       }
     }
 
-    if (!db) {
-      res.status(503).json({
-        error: 'Service temporarily unavailable: Firestore database connection is not established.',
-      });
+    const cleanedIdempotencyKey = idempotencyKey.trim();
+    const cacheKey = `${CONFIGURED_SHOP_ID}:${cleanedIdempotencyKey}`;
+
+    // Return cached response for duplicate clicks without hitting Firestore
+    const cachedResponse = idempotencyResponseCache.get(cacheKey);
+    if (cachedResponse) {
+      res.status(200).json(cachedResponse);
       return;
     }
 
-    const cleanedIdempotencyKey = idempotencyKey.trim();
-    const idempotencyDocRef = db
-      .collection('shops')
-      .doc(CONFIGURED_SHOP_ID)
-      .collection('checkoutIdempotency')
-      .doc(cleanedIdempotencyKey);
+    // Coalesce concurrent requests with the same idempotencyKey
+    const existingInFlight = inFlightIdempotencyMap.get(cacheKey);
+    if (existingInFlight) {
+      const result = await existingInFlight;
+      res.status(result.status).json(result.body);
+      return;
+    }
 
-    try {
-      // Execute transaction for persistent idempotency and order persistence
-      const result = await db.runTransaction(async (transaction) => {
-        // 1. Check if idempotency record already exists
-        const idempotencySnap = await transaction.get(idempotencyDocRef);
-        if (idempotencySnap.exists) {
-          const cachedData = idempotencySnap.data();
-          if (cachedData && cachedData.responseBody) {
-            return { cached: true, responseBody: cachedData.responseBody };
-          }
-        }
-
-        // 2. Targeted document fetches for only unique ordered productIds + storefront/meta
+    const executionPromise = (async (): Promise<{
+      status: number;
+      body: CheckoutSuccessResponse | { error: string };
+    }> => {
+      try {
+        // 1. Targeted document fetches for only unique ordered productIds + storefront/meta
         const orderedProductIds = cartItems.map((item) => item.productId);
         const [catalogMap, storefrontMeta] = await Promise.all([
           fetchAuthoritativeCatalogItems(CONFIGURED_SHOP_ID, orderedProductIds),
@@ -345,17 +486,7 @@ export function createCheckoutApp(options?: CheckoutAppOptions) {
         let subtotal = 0;
         let totalQuantity = 0;
         const requestedBaseByProduct = new Map<string, number>();
-        const validatedLines: Array<{
-          ownerUid: string;
-          productId: string;
-          productName: string;
-          unitName: string;
-          conversionFactor: number;
-          quantity: number;
-          baseQuantity: number;
-          unitPrice: number;
-          lineTotal: number;
-        }> = [];
+        const validatedLines: ValidatedOrderLine[] = [];
 
         for (const cartItem of cartItems) {
           const prod = catalogMap.get(cartItem.productId);
@@ -367,7 +498,7 @@ export function createCheckoutApp(options?: CheckoutAppOptions) {
           let conversionFactor = 1;
 
           if (cartItem.unitName === prod.unit) {
-            unitPrice = prod.salePrice;
+            unitPrice = Math.max(0, Math.round(prod.salePrice));
             conversionFactor = 1;
           } else {
             const pkg = prod.packagingUnits.find(
@@ -376,7 +507,7 @@ export function createCheckoutApp(options?: CheckoutAppOptions) {
             if (!pkg) {
               throw new Error(`UNIT_UNAVAILABLE:${cartItem.unitName}:${prod.name}`);
             }
-            unitPrice = pkg.salePrice;
+            unitPrice = Math.max(0, Math.round(pkg.salePrice));
             conversionFactor = pkg.conversionQty;
           }
 
@@ -387,19 +518,22 @@ export function createCheckoutApp(options?: CheckoutAppOptions) {
           }
           requestedBaseByProduct.set(prod.id, cumulativeBase);
 
-          const lineTotal = cartItem.quantity * unitPrice;
+          const lineTotal = Math.round(cartItem.quantity * unitPrice);
           subtotal += lineTotal;
           // Calculate totalQuantity using baseQtyNeeded for Shop Management inventory compatibility
           totalQuantity += baseQtyNeeded;
 
           // Use authoritative catalog productId when available
           const authoritativeProductId = (prod.productId || prod.id || cartItem.productId).trim();
+          const safeProductName = (prod.name || 'Unnamed Item').trim().slice(0, 180) || 'Unnamed Item';
+          const safeUnitName = cartItem.unitName.trim().slice(0, 40) || 'Unit';
 
           validatedLines.push({
             ownerUid: CONFIGURED_SHOP_ID,
+            shopId: CONFIGURED_SHOP_ID,
             productId: authoritativeProductId,
-            productName: prod.name,
-            unitName: cartItem.unitName,
+            productName: safeProductName,
+            unitName: safeUnitName,
             conversionFactor,
             quantity: cartItem.quantity,
             baseQuantity: baseQtyNeeded,
@@ -408,8 +542,8 @@ export function createCheckoutApp(options?: CheckoutAppOptions) {
           });
         }
 
-        // Delivery fee recalculation
-        let deliveryFee = storefrontMeta.deliveryFee || 0;
+        // Delivery fee recalculation (whole integer PKR to satisfy isWholeMoney)
+        let deliveryFee = Math.max(0, Math.round(storefrontMeta.deliveryFee || 0));
         if (
           storefrontMeta.freeDeliveryThreshold &&
           subtotal >= storefrontMeta.freeDeliveryThreshold
@@ -418,48 +552,38 @@ export function createCheckoutApp(options?: CheckoutAppOptions) {
         }
         const totalAmount = subtotal + deliveryFee;
 
-        // Generate Order Number & ID
+        // Deterministic orderId derived from idempotencyKey so duplicate requests
+        // cannot create duplicate order documents even across server restarts
+        const idempotencyHash = crypto
+          .createHash('sha256')
+          .update(cacheKey)
+          .digest('hex')
+          .slice(0, 24);
+        const orderId = `ord_${idempotencyHash}`;
+
         const now = new Date();
         const yy = String(now.getFullYear()).slice(-2);
         const mm = String(now.getMonth() + 1).padStart(2, '0');
         const dd = String(now.getDate()).padStart(2, '0');
         const rand = Math.floor(1000 + Math.random() * 9000);
         const orderNumber = `WEB-${yy}${mm}${dd}-${rand}`;
-        const orderId = `ord_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
 
-        const orderHeader = {
-          id: orderId,
-          ownerUid: CONFIGURED_SHOP_ID,
+        await commitOrderViaFirestoreRest({
           shopId: CONFIGURED_SHOP_ID,
+          orderId,
           orderNumber,
           customerName: name,
           customerPhone: phone,
           customerAddress: address,
           customerNotes: notes,
-          paymentMethod: 'Cash on Delivery',
-          status: 'Pending Confirmation',
-          itemCount: validatedLines.length,
           totalQuantity,
           subtotal,
           deliveryFee,
           totalAmount,
-          createdAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        };
+          validatedLines,
+        });
 
-        const orderDocRef = db.collection('shops').doc(CONFIGURED_SHOP_ID).collection('websiteOrders').doc(orderId);
-        transaction.set(orderDocRef, orderHeader);
-
-        for (const line of validatedLines) {
-          const lineRef = orderDocRef.collection('items').doc();
-          transaction.set(lineRef, {
-            ...line,
-            ownerUid: CONFIGURED_SHOP_ID,
-            createdAt: FieldValue.serverTimestamp(),
-          });
-        }
-
-        const successResponse = {
+        const successResponse: CheckoutSuccessResponse = {
           success: true,
           orderId,
           orderNumber,
@@ -469,45 +593,68 @@ export function createCheckoutApp(options?: CheckoutAppOptions) {
           totalAmount,
         };
 
-        // Save persistent idempotency record within transaction
-        transaction.set(idempotencyDocRef, {
-          createdAt: FieldValue.serverTimestamp(),
-          responseBody: successResponse,
-        });
+        setCachedIdempotencyResponse(cacheKey, successResponse);
 
-        return { cached: false, responseBody: successResponse };
-      });
+        return { status: 200, body: successResponse };
+      } catch (err: any) {
+        if (err instanceof OrderAlreadyExistsError) {
+          return {
+            status: 409,
+            body: { error: 'This order has already been submitted. Please refresh to place a new order.' },
+          };
+        }
 
-      res.status(200).json(result.responseBody);
-    } catch (err: any) {
-      const errMessage = err instanceof Error ? err.message : String(err);
-      if (errMessage.startsWith('PRODUCT_UNAVAILABLE:')) {
-        const prodId = errMessage.split(':')[1];
-        res.status(400).json({ error: `Product "${prodId}" is not currently available for purchase.` });
-        return;
-      }
-      if (errMessage.startsWith('UNIT_UNAVAILABLE:')) {
-        const [, unitName, prodName] = errMessage.split(':');
-        res.status(400).json({ error: `Unit option "${unitName}" is not available for ${prodName}.` });
-        return;
-      }
-      if (errMessage.startsWith('INSUFFICIENT_STOCK:')) {
-        const [, prodName, currentStock] = errMessage.split(':');
-        res.status(400).json({ error: `Insufficient stock for "${prodName}". Available: ${currentStock}.` });
-        return;
-      }
-      if (errMessage.includes('Failed to fetch storefront metadata') || errMessage.includes('Failed to fetch authoritative catalog item')) {
-        console.error('[Server Checkout] Storefront metadata or catalog unreachable:', err);
-        res.status(503).json({
-          error: 'Service temporarily unavailable: Unable to verify storefront catalog or pricing metadata.',
-        });
-        return;
-      }
+        const errMessage = err instanceof Error ? err.message : String(err);
+        if (errMessage.startsWith('PRODUCT_UNAVAILABLE:')) {
+          const prodId = errMessage.split(':')[1];
+          return {
+            status: 400,
+            body: { error: `Product "${prodId}" is not currently available for purchase.` },
+          };
+        }
+        if (errMessage.startsWith('UNIT_UNAVAILABLE:')) {
+          const [, unitName, prodName] = errMessage.split(':');
+          return {
+            status: 400,
+            body: { error: `Unit option "${unitName}" is not available for ${prodName}.` },
+          };
+        }
+        if (errMessage.startsWith('INSUFFICIENT_STOCK:')) {
+          const [, prodName, currentStock] = errMessage.split(':');
+          return {
+            status: 400,
+            body: { error: `Insufficient stock for "${prodName}". Available: ${currentStock}.` },
+          };
+        }
+        if (
+          errMessage.includes('Failed to fetch storefront metadata') ||
+          errMessage.includes('Failed to fetch authoritative catalog item')
+        ) {
+          console.error('[Server Checkout] Storefront metadata or catalog unreachable:', err);
+          return {
+            status: 503,
+            body: {
+              error: 'Service temporarily unavailable: Unable to verify storefront catalog or pricing metadata.',
+            },
+          };
+        }
 
-      console.error('[Server Checkout] Critical transaction or database write failure:', err);
-      res.status(503).json({
-        error: 'Order could not be confirmed at this time due to a database error. Please try again later.',
-      });
+        console.error('[Server Checkout] Critical Firestore REST write failure:', err);
+        return {
+          status: 503,
+          body: {
+            error: 'Order could not be confirmed at this time due to a database error. Please try again later.',
+          },
+        };
+      }
+    })();
+
+    inFlightIdempotencyMap.set(cacheKey, executionPromise);
+    try {
+      const result = await executionPromise;
+      res.status(result.status).json(result.body);
+    } finally {
+      inFlightIdempotencyMap.delete(cacheKey);
     }
   });
 

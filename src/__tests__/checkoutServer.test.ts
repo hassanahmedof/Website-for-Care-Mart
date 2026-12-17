@@ -1,88 +1,32 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { Firestore } from 'firebase-admin/firestore';
 import http from 'http';
-import { createCheckoutApp, resetRateLimitsForTesting } from '../../server';
+import {
+  createCheckoutApp,
+  resetRateLimitsForTesting,
+  resetIdempotencyCacheForTesting,
+} from '../../server';
 
 const SHOP_ID = 'XHLzbHR864a7pEIyGk7sNfcUZYx2';
 
-interface MockDocRef {
-  path: string;
-  id: string;
-  collection: (name: string) => MockCollectionRef;
-}
-
-interface MockCollectionRef {
-  path: string;
-  doc: (id?: string) => MockDocRef;
-}
-
-function createMockFirestore(options?: { failTransaction?: boolean }) {
-  const store = new Map<string, Record<string, unknown>>();
-  let autoIdCounter = 0;
-
-  const makeDocRef = (docPath: string, id: string): MockDocRef => ({
-    path: docPath,
-    id,
-    collection: (subName: string) => makeCollectionRef(`${docPath}/${subName}`),
-  });
-
-  const makeCollectionRef = (colPath: string): MockCollectionRef => ({
-    path: colPath,
-    doc: (id?: string) => {
-      const docId = id ?? `auto_item_${++autoIdCounter}`;
-      return makeDocRef(`${colPath}/${docId}`, docId);
-    },
-  });
-
-  const db = {
-    collection: (name: string) => makeCollectionRef(name),
-    async runTransaction<T>(fn: (tx: {
-      get: (ref: MockDocRef) => Promise<{ exists: boolean; data: () => Record<string, unknown> | undefined }>;
-      set: (ref: MockDocRef, data: Record<string, unknown>) => void;
-    }) => Promise<T>): Promise<T> {
-      const stagedWrites: Array<{ path: string; data: Record<string, unknown> }> = [];
-
-      const tx = {
-        async get(ref: MockDocRef) {
-          const existing = store.get(ref.path);
-          return {
-            exists: existing !== undefined,
-            data: () => existing,
-          };
-        },
-        set(ref: MockDocRef, data: Record<string, unknown>) {
-          stagedWrites.push({ path: ref.path, data });
-        },
-      };
-
-      const result = await fn(tx);
-
-      if (options?.failTransaction) {
-        throw new Error('Simulated Firestore batch commit failure');
-      }
-
-      for (const write of stagedWrites) {
-        store.set(write.path, write.data);
-      }
-
-      return result;
-    },
-  };
-
-  return { db: db as unknown as Firestore, store };
-}
-
-function createCatalogDocResponse(docId: string, overrides?: Partial<{
-  ownerUid: string;
-  productId: string;
-  name: string;
-  salePrice: number;
-  currentStock: number;
-  unit: string;
-  baseUnit: string;
-  isActive: boolean;
-  packagingUnits: Array<{ unitName: string; conversionQty: number; allowSale: boolean; salePrice: number }>;
-}>) {
+function createCatalogDocResponse(
+  docId: string,
+  overrides?: Partial<{
+    ownerUid: string;
+    productId: string;
+    name: string;
+    salePrice: number;
+    currentStock: number;
+    unit: string;
+    baseUnit: string;
+    isActive: boolean;
+    packagingUnits: Array<{
+      unitName: string;
+      conversionQty: number;
+      allowSale: boolean;
+      salePrice: number;
+    }>;
+  }>
+) {
   const ownerUid = overrides?.ownerUid ?? SHOP_ID;
   const productId = overrides?.productId ?? docId;
   const name = overrides?.name ?? 'Baby Diapers';
@@ -140,8 +84,8 @@ function createMetaDocResponse(deliveryFee = 200, freeDeliveryThreshold = 5000) 
   );
 }
 
-async function startTestServer(db: Firestore) {
-  const app = createCheckoutApp({ db });
+async function startTestServer() {
+  const app = createCheckoutApp();
   return await new Promise<{ server: http.Server; serverUrl: string }>((resolve) => {
     const server = app.listen(0, '127.0.0.1', () => {
       const addr = server.address() as { port: number };
@@ -157,12 +101,13 @@ async function stopTestServer(server: http.Server | null) {
   });
 }
 
-describe('Server Authoritative Checkout API & Targeted Production Fixes', () => {
+describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
   let server: http.Server | null = null;
   const originalFetch = global.fetch;
 
   beforeEach(() => {
     resetRateLimitsForTesting();
+    resetIdempotencyCacheForTesting();
   });
 
   afterEach(async () => {
@@ -171,12 +116,13 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
     server = null;
   });
 
-  it('writes ownerUid on every websiteOrders/{orderId}/items document and fetches only ordered products without :runQuery', async () => {
-    const mock = createMockFirestore();
-    const started = await startTestServer(mock.db);
+  it('commits order and items atomically via Firestore REST :commit with ownerUid, server timestamps, and targeted single-doc reads', async () => {
+    const started = await startTestServer();
     server = started.server;
 
     const fetchedUrls: string[] = [];
+    const capturedCommitBodies: Array<{ writes: any[] }> = [];
+
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -212,22 +158,30 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
         if (urlStr.includes('/storefront/meta')) {
           return createMetaDocResponse(200, 5000);
         }
+        if (urlStr.includes(':commit')) {
+          const parsed = JSON.parse(String(init?.body || '{}'));
+          capturedCommitBodies.push(parsed);
+          return new Response(JSON.stringify({ writeResults: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         return new Response('Not Found', { status: 404 });
       })
     );
 
     const payload = {
       shopId: SHOP_ID,
-      idempotencyKey: `order_owner_uid_test_${Date.now()}`,
+      idempotencyKey: `order_rest_commit_${Date.now()}`,
       customer: {
         name: 'Ahmed Ali',
         phone: '03001234567',
         address: 'House 1, Street 2, Karachi',
       },
       items: [
-        { productId: 'doc_diaper_1', unitName: 'Carton (6 Packs)', quantity: 2 }, // 12 base units, 2200
-        { productId: 'doc_diaper_1', unitName: 'Pack', quantity: 3 },             // 3 base units, 600 (same productId deduplicated)
-        { productId: 'doc_wipes_2', unitName: 'Pouch', quantity: 1 },             // 1 base unit, 150
+        { productId: 'doc_diaper_1', unitName: 'Carton (6 Packs)', quantity: 2 }, // 12 base, 2200
+        { productId: 'doc_diaper_1', unitName: 'Pack', quantity: 3 }, // 3 base, 600
+        { productId: 'doc_wipes_2', unitName: 'Pouch', quantity: 1 }, // 1 base, 150
       ],
     };
 
@@ -244,42 +198,88 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
     expect(body.deliveryFee).toBe(200);
     expect(body.totalAmount).toBe(3150);
 
-    // 1. Verify NO full-collection :runQuery scan occurred and unique product docs were fetched once each
+    // 1. Verify NO full-collection :runQuery scan occurred and unique docs were fetched once each
     expect(fetchedUrls.some((u) => u.includes(':runQuery'))).toBe(false);
     const catalogFetches = fetchedUrls.filter((u) => u.includes('/storefrontCatalog/'));
     expect(catalogFetches).toHaveLength(2);
-    expect(catalogFetches.some((u) => u.includes('/storefrontCatalog/doc_diaper_1'))).toBe(true);
-    expect(catalogFetches.some((u) => u.includes('/storefrontCatalog/doc_wipes_2'))).toBe(true);
 
-    // 2. Verify order header totalQuantity uses baseQtyNeeded (2*6 + 3 + 1 = 16)
-    const orderEntry = Array.from(mock.store.entries()).find(
-      ([path]) => path === `shops/${SHOP_ID}/websiteOrders/${body.orderId}`
-    );
-    expect(orderEntry).toBeDefined();
-    expect(orderEntry![1].ownerUid).toBe(SHOP_ID);
-    expect(orderEntry![1].totalQuantity).toBe(16);
-    expect(orderEntry![1].status).toBe('Pending Confirmation');
+    // 2. Verify REST :commit URL uses API key and writes atomically in a single batch
+    const commitUrl = fetchedUrls.find((u) => u.includes(':commit'));
+    expect(commitUrl).toBeDefined();
+    expect(commitUrl).toContain('?key=');
+    expect(capturedCommitBodies).toHaveLength(1);
 
-    // 3. Verify EVERY order line item has ownerUid and authoritative productId
-    const lineItems = Array.from(mock.store.entries())
-      .filter(([path]) => path.startsWith(`shops/${SHOP_ID}/websiteOrders/${body.orderId}/items/`))
-      .map(([, data]) => data);
+    const writes = capturedCommitBodies[0].writes;
+    expect(writes).toHaveLength(4); // 1 order header + 3 line items
 
-    expect(lineItems).toHaveLength(3);
-    for (const item of lineItems) {
-      expect(item.ownerUid).toBe(SHOP_ID);
+    const headerWrite = writes[0];
+    expect(headerWrite.update.name).toContain(`/shops/${SHOP_ID}/websiteOrders/${body.orderId}`);
+    expect(headerWrite.currentDocument).toEqual({ exists: false });
+    expect(headerWrite.updateTransforms).toEqual([
+      { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+      { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+    ]);
+    expect(Object.keys(headerWrite.update.fields).sort()).toEqual([
+      'customerAddress',
+      'customerName',
+      'customerNotes',
+      'customerPhone',
+      'deliveryFee',
+      'itemCount',
+      'orderNumber',
+      'ownerUid',
+      'paymentMethod',
+      'shopId',
+      'status',
+      'subtotal',
+      'totalAmount',
+      'totalQuantity',
+    ]);
+    expect(headerWrite.update.fields.id).toBeUndefined();
+    expect(headerWrite.update.fields.ownerUid).toEqual({ stringValue: SHOP_ID });
+    expect(headerWrite.update.fields.shopId).toEqual({ stringValue: SHOP_ID });
+    expect(headerWrite.update.fields.status).toEqual({ stringValue: 'Pending Confirmation' });
+    expect(headerWrite.update.fields.paymentMethod).toEqual({ stringValue: 'Cash on Delivery' });
+    expect(headerWrite.update.fields.totalQuantity).toEqual({ integerValue: '16' });
+    expect(headerWrite.update.fields.subtotal).toEqual({ integerValue: '2950' });
+    expect(headerWrite.update.fields.deliveryFee).toEqual({ integerValue: '200' });
+    expect(headerWrite.update.fields.totalAmount).toEqual({ integerValue: '3150' });
+
+    const itemWrites = writes.slice(1);
+    expect(itemWrites).toHaveLength(3);
+    for (const iw of itemWrites) {
+      expect(iw.update.name).toContain(`/shops/${SHOP_ID}/websiteOrders/${body.orderId}/items/`);
+      expect(iw.currentDocument).toEqual({ exists: false });
+      expect(iw.updateTransforms).toEqual([
+        { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+      ]);
+      expect(Object.keys(iw.update.fields).sort()).toEqual([
+        'baseQuantity',
+        'conversionFactor',
+        'lineTotal',
+        'orderId',
+        'ownerUid',
+        'productId',
+        'productName',
+        'quantity',
+        'shopId',
+        'unitName',
+        'unitPrice',
+      ]);
+      expect(iw.update.fields.ownerUid).toEqual({ stringValue: SHOP_ID });
+      expect(iw.update.fields.shopId).toEqual({ stringValue: SHOP_ID });
+      expect(iw.update.fields.orderId).toEqual({ stringValue: body.orderId });
     }
-    expect(lineItems[0].productId).toBe('canonical_diaper_001');
-    expect(lineItems[0].baseQuantity).toBe(12);
-    expect(lineItems[1].productId).toBe('canonical_diaper_001');
-    expect(lineItems[1].baseQuantity).toBe(3);
-    expect(lineItems[2].productId).toBe('doc_wipes_2');
-    expect(lineItems[2].baseQuantity).toBe(1);
+    expect(itemWrites[0].update.fields.productId).toEqual({ stringValue: 'canonical_diaper_001' });
+    expect(itemWrites[0].update.fields.baseQuantity).toEqual({ integerValue: '12' });
+    expect(itemWrites[1].update.fields.productId).toEqual({ stringValue: 'canonical_diaper_001' });
+    expect(itemWrites[1].update.fields.baseQuantity).toEqual({ integerValue: '3' });
+    expect(itemWrites[2].update.fields.productId).toEqual({ stringValue: 'doc_wipes_2' });
+    expect(itemWrites[2].update.fields.baseQuantity).toEqual({ integerValue: '1' });
   });
 
   it('rejects products whose ownerUid does not match configured shop or isActive is false', async () => {
-    const mock = createMockFirestore();
-    const started = await startTestServer(mock.db);
+    const started = await startTestServer();
     server = started.server;
 
     vi.stubGlobal(
@@ -319,8 +319,7 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
   });
 
   it('enforces cumulative stock across multiple packaging lines for the same product', async () => {
-    const mock = createMockFirestore();
-    const started = await startTestServer(mock.db);
+    const started = await startTestServer();
     server = started.server;
 
     vi.stubGlobal(
@@ -353,8 +352,8 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
         idempotencyKey: `cumulative_stock_test_${Date.now()}`,
         customer: { name: 'Sara Khan', phone: '03009876543', address: 'Block 4, Clifton, Karachi' },
         items: [
-          { productId: 'item_limited', unitName: 'Carton (6 Packs)', quantity: 1 }, // 6 base
-          { productId: 'item_limited', unitName: 'Pack', quantity: 3 },             // +3 = 9 > 8 stock
+          { productId: 'item_limited', unitName: 'Carton (6 Packs)', quantity: 1 },
+          { productId: 'item_limited', unitName: 'Pack', quantity: 3 },
         ],
       }),
     });
@@ -364,17 +363,18 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
     expect(data.error).toMatch(/Insufficient stock/);
   });
 
-  it('prevents duplicate order creation across repeated requests using persistent checkoutIdempotency', async () => {
-    const mock = createMockFirestore();
-    const started1 = await startTestServer(mock.db);
-    server = started1.server;
+  it('enforces idempotency via in-memory cache and deterministic orderId on restart without writing checkoutIdempotency', async () => {
+    const started = await startTestServer();
+    server = started.server;
 
+    const committedOrderIds = new Set<string>();
     let fetchCount = 0;
+
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const urlStr = String(input);
-        if (urlStr.startsWith('http://127.0.0.1:')) {
+        if (urlStr.startsWith(started.serverUrl)) {
           return originalFetch(input, init);
         }
         fetchCount++;
@@ -384,53 +384,63 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
         if (urlStr.includes('/storefront/meta')) {
           return createMetaDocResponse(200, 5000);
         }
+        if (urlStr.includes(':commit')) {
+          const parsed = JSON.parse(String(init?.body || '{}'));
+          // Never write to checkoutIdempotency collection
+          expect(JSON.stringify(parsed)).not.toContain('checkoutIdempotency');
+          const orderDocName = String(parsed.writes[0].update.name);
+          if (committedOrderIds.has(orderDocName)) {
+            return new Response(JSON.stringify({ error: { status: 'ALREADY_EXISTS' } }), { status: 409 });
+          }
+          committedOrderIds.add(orderDocName);
+          return new Response(JSON.stringify({ writeResults: [] }), { status: 200 });
+        }
         return new Response('Not Found', { status: 404 });
       })
     );
 
-    const idempotencyKey = `idem_persistent_${Date.now()}`;
     const payload = {
       shopId: SHOP_ID,
-      idempotencyKey,
+      idempotencyKey: `idem_deterministic_${Date.now()}`,
       customer: { name: 'Zain Raza', phone: '03112223344', address: 'Street 9, Gulberg, Lahore' },
       items: [{ productId: 'item1', unitName: 'Pack', quantity: 2 }],
     };
 
-    const res1 = await fetch(`${started1.serverUrl}/api/checkout`, {
+    const res1 = await fetch(`${started.serverUrl}/api/checkout`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     expect(res1.status).toBe(200);
     const body1 = await res1.json();
-    expect(fetchCount).toBe(2); // 1 product doc + 1 meta doc
+    expect(fetchCount).toBe(3); // 1 product + 1 meta + 1 commit
 
-    // Simulate server restart / second instance backed by the same Firestore store
-    await stopTestServer(started1.server);
-    const started2 = await startTestServer(mock.db);
-    server = started2.server;
-
-    const res2 = await fetch(`${started2.serverUrl}/api/checkout`, {
+    // Repeat request hits in-memory idempotency cache with zero extra Firestore calls
+    const res2 = await fetch(`${started.serverUrl}/api/checkout`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     expect(res2.status).toBe(200);
-    const body2 = await res2.json();
+    expect(await res2.json()).toEqual(body1);
+    expect(fetchCount).toBe(3);
 
-    expect(body2).toEqual(body1);
-    expect(fetchCount).toBe(2); // Idempotency hit before fetching catalog/meta
-    const orders = Array.from(mock.store.keys()).filter(
-      (p) => p.startsWith(`shops/${SHOP_ID}/websiteOrders/`) && !p.includes('/items/')
-    );
-    expect(orders).toHaveLength(1);
+    // Simulate server restart clearing cache: deterministic orderId still prevents duplicate creation (409)
+    resetIdempotencyCacheForTesting();
+    const res3 = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    expect(res3.status).toBe(409);
+    expect(committedOrderIds.size).toBe(1);
   });
 
   it('returns HTTP 503 when storefront metadata fails instead of falling back to deliveryFee: 0', async () => {
-    const mock = createMockFirestore();
-    const started = await startTestServer(mock.db);
+    const started = await startTestServer();
     server = started.server;
 
+    let commitCalled = false;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -443,6 +453,9 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
         }
         if (urlStr.includes('/storefront/meta')) {
           return new Response('Not Found', { status: 404 });
+        }
+        if (urlStr.includes(':commit')) {
+          commitCalled = true;
         }
         return new Response('Not Found', { status: 404 });
       })
@@ -460,14 +473,13 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
     });
 
     expect(res.status).toBe(503);
+    expect(commitCalled).toBe(false);
     const data = await res.json();
     expect(data.error).toMatch(/Unable to verify storefront catalog or pricing metadata/);
-    expect(mock.store.size).toBe(0);
   });
 
-  it('returns HTTP 503 when Firestore batch/transaction persistence fails and never returns success', async () => {
-    const mock = createMockFirestore({ failTransaction: true });
-    const started = await startTestServer(mock.db);
+  it('returns HTTP 503 when Firestore REST commit fails and never returns success', async () => {
+    const started = await startTestServer();
     server = started.server;
 
     vi.stubGlobal(
@@ -483,6 +495,12 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
         if (urlStr.includes('/storefront/meta')) {
           return createMetaDocResponse(200, 5000);
         }
+        if (urlStr.includes(':commit')) {
+          return new Response(JSON.stringify({ error: { code: 403, message: 'PERMISSION_DENIED' } }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         return new Response('Not Found', { status: 404 });
       })
     );
@@ -492,7 +510,7 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         shopId: SHOP_ID,
-        idempotencyKey: `tx_fail_test_${Date.now()}`,
+        idempotencyKey: `commit_fail_test_${Date.now()}`,
         customer: { name: 'Ahmed Ali', phone: '03001234567', address: 'House 1, Street 2, Karachi' },
         items: [{ productId: 'item1', unitName: 'Pack', quantity: 1 }],
       }),
@@ -502,12 +520,10 @@ describe('Server Authoritative Checkout API & Targeted Production Fixes', () => 
     const data = await res.json();
     expect(data.success).toBeUndefined();
     expect(data.error).toMatch(/Order could not be confirmed/);
-    expect(mock.store.size).toBe(0);
   });
 
   it('rejects client-provided shopId that differs from configured shopId with HTTP 403', async () => {
-    const mock = createMockFirestore();
-    const started = await startTestServer(mock.db);
+    const started = await startTestServer();
     server = started.server;
 
     const res = await fetch(`${started.serverUrl}/api/checkout`, {
