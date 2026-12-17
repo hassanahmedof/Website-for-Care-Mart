@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Loader2, Store, AlertTriangle, WifiOff } from 'lucide-react';
 import {
   discoverShopId,
@@ -39,6 +39,30 @@ export default function App() {
   } | null>(null);
   const [stockAlertMessage, setStockAlertMessage] = useState<string | null>(null);
 
+  const stockAlertTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Clean up stock alert timeout on unmount
+  useEffect(() => {
+    return () => {
+      if (stockAlertTimeoutRef.current) {
+        clearTimeout(stockAlertTimeoutRef.current);
+        stockAlertTimeoutRef.current = null;
+      }
+    };
+  }, []);
+
+  const triggerStockAlert = (msg: string) => {
+    if (stockAlertTimeoutRef.current) {
+      clearTimeout(stockAlertTimeoutRef.current);
+      stockAlertTimeoutRef.current = null;
+    }
+    setStockAlertMessage(msg);
+    stockAlertTimeoutRef.current = setTimeout(() => {
+      setStockAlertMessage(null);
+      stockAlertTimeoutRef.current = null;
+    }, 5000);
+  };
+
   // Monitor network online/offline state
   useEffect(() => {
     const handleOnline = () => setIsOffline(false);
@@ -76,6 +100,8 @@ export default function App() {
 
     let loadedMeta = false;
     let loadedCatalog = false;
+    let metaFromCache = false;
+    let catalogFromCache = false;
 
     const checkDone = () => {
       if (loadedMeta && loadedCatalog) {
@@ -87,7 +113,8 @@ export default function App() {
       shopId,
       (m, fromCache) => {
         setMeta(m);
-        if (fromCache) setIsFromCache(true);
+        metaFromCache = Boolean(fromCache);
+        setIsFromCache(metaFromCache || catalogFromCache);
         loadedMeta = true;
         checkDone();
       },
@@ -101,7 +128,8 @@ export default function App() {
       shopId,
       (items, fromCache) => {
         setCatalog(items);
-        if (fromCache) setIsFromCache(true);
+        catalogFromCache = Boolean(fromCache);
+        setIsFromCache(metaFromCache || catalogFromCache);
         loadedCatalog = true;
         checkDone();
       },
@@ -166,18 +194,39 @@ export default function App() {
               maxAvailableBase: maxBase,
             };
           }
-          return {
-            ...item,
-            maxAvailableBase: maxBase,
-          };
+          if (item.maxAvailableBase !== maxBase) {
+            return {
+              ...item,
+              maxAvailableBase: maxBase,
+            };
+          }
+          return item;
         })
         .filter(Boolean) as CartItem[];
 
       if (clamped) {
-        setStockAlertMessage(
+        triggerStockAlert(
           'Some items in your bag were adjusted or removed due to live stock updates.'
         );
-        setTimeout(() => setStockAlertMessage(null), 5000);
+      }
+
+      // Skip localStorage.setItem if cart items did not change
+      const hasChanged =
+        updated.length !== prevItems.length ||
+        updated.some((item, idx) => {
+          const prev = prevItems[idx];
+          return (
+            item.productId !== prev.productId ||
+            item.unitName !== prev.unitName ||
+            item.quantity !== prev.quantity ||
+            item.baseQuantity !== prev.baseQuantity ||
+            item.unitPrice !== prev.unitPrice ||
+            item.maxAvailableBase !== prev.maxAvailableBase
+          );
+        });
+
+      if (!hasChanged) {
+        return prevItems;
       }
 
       try {
@@ -257,16 +306,21 @@ export default function App() {
   const handleUpdateQuantity = (productId: string, unitName: string, delta: number) => {
     if (!shopId) return;
     setCartItems((prev) => {
+      let didChange = false;
       const next = prev
         .map((item) => {
           if (item.productId === productId && item.unitName === unitName) {
             const nextQty = item.quantity + delta;
-            if (nextQty <= 0) return null;
+            if (nextQty <= 0) {
+              didChange = true;
+              return null;
+            }
             const nextBase = nextQty * item.conversionFactor;
             if (nextBase > item.maxAvailableBase) {
               alert('Cannot exceed available stock.');
               return item;
             }
+            didChange = true;
             return {
               ...item,
               quantity: nextQty,
@@ -276,6 +330,10 @@ export default function App() {
           return item;
         })
         .filter(Boolean) as CartItem[];
+
+      if (!didChange) {
+        return prev;
+      }
 
       try {
         localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(next));
@@ -292,6 +350,9 @@ export default function App() {
       const next = prev.filter(
         (i) => !(i.productId === productId && i.unitName === unitName)
       );
+      if (next.length === prev.length) {
+        return prev;
+      }
       try {
         localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(next));
       } catch {

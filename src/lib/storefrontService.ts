@@ -17,7 +17,61 @@ import type {
 // Cache for active listeners to prevent duplicate Firestore snapshots
 let activeCatalogUnsub: Unsubscribe | null = null;
 let activeMetaUnsub: Unsubscribe | null = null;
-let currentSubscribedShopId: string | null = null;
+let currentMetaShopId: string | null = null;
+let currentCatalogShopId: string | null = null;
+
+let activeIdempotencyKey: string | null = null;
+let lastCheckoutSignature: string | null = null;
+
+function computeCheckoutPayloadSignature(
+  shopId: string,
+  cartItems: CartItem[],
+  customer: {
+    name: string;
+    phone: string;
+    address: string;
+    notes?: string;
+  },
+  deliveryFee: number
+): string {
+  const itemsKey = cartItems
+    .map((item) => `${item.productId}:${item.unitName}:${item.quantity}`)
+    .sort()
+    .join('|');
+
+  return JSON.stringify({
+    shopId,
+    name: customer.name.trim(),
+    phone: customer.phone.trim(),
+    address: customer.address.trim(),
+    notes: (customer.notes || '').trim(),
+    itemsKey,
+    deliveryFee,
+  });
+}
+
+let onSnapshotFn = onSnapshot;
+
+export function setOnSnapshotForTesting(fn?: typeof onSnapshot): void {
+  onSnapshotFn = fn || onSnapshot;
+}
+
+export function resetCheckoutIdempotencyForTesting(): void {
+  activeIdempotencyKey = null;
+  lastCheckoutSignature = null;
+}
+
+export function getActiveIdempotencyKeyForTesting(): string | null {
+  return activeIdempotencyKey;
+}
+
+export function getCurrentMetaShopId(): string | null {
+  return currentMetaShopId;
+}
+
+export function getCurrentCatalogShopId(): string | null {
+  return currentCatalogShopId;
+}
 
 /**
  * Resolves the shopId authoritatively.
@@ -108,19 +162,21 @@ export function mapSafeStorefrontMeta(
 
 /**
  * Real-time listener for public storefront metadata.
+ * Always unsubscribes previous active listener before creating a new one.
  */
 export function subscribeStorefrontMeta(
   shopId: string,
   onMeta: (meta: StorefrontMeta | null, isFromCache?: boolean) => void,
   onError?: (err: Error) => void
 ): () => void {
-  if (activeMetaUnsub && currentSubscribedShopId !== shopId) {
+  if (activeMetaUnsub) {
     activeMetaUnsub();
     activeMetaUnsub = null;
+    currentMetaShopId = null;
   }
 
   const metaRef = doc(db, 'shops', shopId, 'storefront', 'meta');
-  const unsub = onSnapshot(
+  const unsub = onSnapshotFn(
     metaRef,
     (snap) => {
       if (snap.exists()) {
@@ -139,27 +195,30 @@ export function subscribeStorefrontMeta(
   );
 
   activeMetaUnsub = unsub;
-  currentSubscribedShopId = shopId;
+  currentMetaShopId = shopId;
 
   return () => {
     unsub();
     if (activeMetaUnsub === unsub) {
       activeMetaUnsub = null;
+      currentMetaShopId = null;
     }
   };
 }
 
 /**
  * Real-time listener for public storefront catalog.
+ * Always unsubscribes previous active listener before creating a new one.
  */
 export function subscribeStorefrontCatalog(
   shopId: string,
   onCatalog: (items: StorefrontCatalogItem[], isFromCache?: boolean) => void,
   onError?: (err: Error) => void
 ): () => void {
-  if (activeCatalogUnsub && currentSubscribedShopId !== shopId) {
+  if (activeCatalogUnsub) {
     activeCatalogUnsub();
     activeCatalogUnsub = null;
+    currentCatalogShopId = null;
   }
 
   const catalogRef = collection(db, 'shops', shopId, 'storefrontCatalog');
@@ -169,7 +228,7 @@ export function subscribeStorefrontCatalog(
     where('isActive', '==', true)
   );
 
-  const unsub = onSnapshot(
+  const unsub = onSnapshotFn(
     q,
     (snap) => {
       const items: StorefrontCatalogItem[] = [];
@@ -185,18 +244,21 @@ export function subscribeStorefrontCatalog(
   );
 
   activeCatalogUnsub = unsub;
-  currentSubscribedShopId = shopId;
+  currentCatalogShopId = shopId;
 
   return () => {
     unsub();
     if (activeCatalogUnsub === unsub) {
       activeCatalogUnsub = null;
+      currentCatalogShopId = null;
     }
   };
 }
 
 /**
  * Submits checkout order through the trusted backend endpoint `POST /api/checkout`.
+ * Reuses the same idempotencyKey when retrying unchanged checkout payload after failure;
+ * generates a new key only after a successful order or when inputs change.
  */
 export async function submitCheckoutOrder(
   shopId: string,
@@ -217,10 +279,22 @@ export async function submitCheckoutOrder(
     throw new Error('Shop identifier is missing.');
   }
 
-  const idempotencyKey =
-    typeof crypto !== 'undefined' && crypto.randomUUID
-      ? crypto.randomUUID()
-      : `ord_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+  const currentSignature = computeCheckoutPayloadSignature(
+    shopId,
+    cartItems,
+    customer,
+    deliveryFee
+  );
+
+  if (!activeIdempotencyKey || lastCheckoutSignature !== currentSignature) {
+    activeIdempotencyKey =
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `ord_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
+    lastCheckoutSignature = currentSignature;
+  }
+
+  const idempotencyKey = activeIdempotencyKey;
 
   const payload = {
     shopId,
@@ -260,6 +334,10 @@ export async function submitCheckoutOrder(
   if (!data || !data.orderId || !data.orderNumber) {
     throw new Error('Invalid response received from checkout server.');
   }
+
+  // Clear idempotency key on success so future distinct orders obtain a new key
+  activeIdempotencyKey = null;
+  lastCheckoutSignature = null;
 
   return {
     orderId: data.orderId,

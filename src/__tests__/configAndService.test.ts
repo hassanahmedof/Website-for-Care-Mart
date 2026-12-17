@@ -3,6 +3,13 @@ import {
   resolveShopId,
   mapSafeCatalogItem,
   mapSafeStorefrontMeta,
+  subscribeStorefrontMeta,
+  subscribeStorefrontCatalog,
+  submitCheckoutOrder,
+  resetCheckoutIdempotencyForTesting,
+  getCurrentMetaShopId,
+  getCurrentCatalogShopId,
+  setOnSnapshotForTesting,
 } from '../lib/storefrontService';
 import { getSafePublicConfig } from '../lib/firebase';
 
@@ -103,5 +110,153 @@ describe('Storefront Configuration & Isolation Safety', () => {
     expect(publicConfig.projectId).toBeDefined();
     expect(publicConfig.firestoreDatabaseId).toBeDefined();
     expect((publicConfig as any).apiKey).toBeUndefined();
+  });
+
+  it('unsubscribes previous active meta and catalog listeners when subscribing to a new or same shop', () => {
+    const unsubMeta1 = vi.fn();
+    const unsubMeta2 = vi.fn();
+    let metaCallCount = 0;
+
+    const unsubCatalog1 = vi.fn();
+    const unsubCatalog2 = vi.fn();
+    let catalogCallCount = 0;
+
+    const mockOnSnapshot = ((ref: any) => {
+      const pathStr = String(ref?.path || '');
+      if (pathStr.includes('/storefront/meta')) {
+        metaCallCount++;
+        return metaCallCount === 1 ? unsubMeta1 : unsubMeta2;
+      }
+      catalogCallCount++;
+      return catalogCallCount === 1 ? unsubCatalog1 : unsubCatalog2;
+    }) as any;
+
+    setOnSnapshotForTesting(mockOnSnapshot);
+
+    try {
+      const cleanupMeta1 = subscribeStorefrontMeta('shop_A', () => {});
+      expect(unsubMeta1).not.toHaveBeenCalled();
+      expect(getCurrentMetaShopId()).toBe('shop_A');
+
+      // Subscribing again must unsubscribe previous active meta listener
+      const cleanupMeta2 = subscribeStorefrontMeta('shop_B', () => {});
+      expect(unsubMeta1).toHaveBeenCalledTimes(1);
+      expect(unsubMeta2).not.toHaveBeenCalled();
+      expect(getCurrentMetaShopId()).toBe('shop_B');
+
+      cleanupMeta1();
+      cleanupMeta2();
+      expect(unsubMeta2).toHaveBeenCalledTimes(1);
+      expect(getCurrentMetaShopId()).toBeNull();
+
+      // Catalog listeners
+      const cleanupCat1 = subscribeStorefrontCatalog('shop_A', () => {});
+      expect(unsubCatalog1).not.toHaveBeenCalled();
+      expect(getCurrentCatalogShopId()).toBe('shop_A');
+
+      const cleanupCat2 = subscribeStorefrontCatalog('shop_B', () => {});
+      expect(unsubCatalog1).toHaveBeenCalledTimes(1);
+      expect(unsubCatalog2).not.toHaveBeenCalled();
+      expect(getCurrentCatalogShopId()).toBe('shop_B');
+
+      cleanupCat1();
+      cleanupCat2();
+      expect(unsubCatalog2).toHaveBeenCalledTimes(1);
+      expect(getCurrentCatalogShopId()).toBeNull();
+    } finally {
+      setOnSnapshotForTesting();
+    }
+  });
+
+  it('reuses idempotencyKey on retry of failed checkout with unchanged inputs, and generates new key when inputs change or after success', async () => {
+    resetCheckoutIdempotencyForTesting();
+
+    const capturedKeys: string[] = [];
+    const originalFetch = global.fetch;
+    let shouldSucceed = false;
+
+    global.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = String(input);
+      if (urlStr.includes('/api/checkout')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        capturedKeys.push(body.idempotencyKey);
+
+        if (!shouldSucceed) {
+          return new Response(JSON.stringify({ error: 'Database temporary timeout' }), { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            orderId: 'ord_123',
+            orderNumber: 'WEB-261217-1001',
+            totalAmount: 1200,
+          }),
+          { status: 200 }
+        );
+      }
+      return originalFetch(input, init);
+    });
+
+    const cart = [
+      {
+        productId: 'p1',
+        productName: 'Item 1',
+        category: 'Cat',
+        brand: 'Brand',
+        unitName: 'Pack',
+        conversionFactor: 1,
+        unitPrice: 500,
+        quantity: 2,
+        baseQuantity: 2,
+        maxAvailableBase: 10,
+        image: '',
+      },
+    ];
+
+    const customer = {
+      name: 'Ahmed',
+      phone: '03001234567',
+      address: 'Street 1, Karachi',
+      notes: 'Fragile',
+    };
+
+    try {
+      // 1. First attempt fails (503)
+      await expect(submitCheckoutOrder('shop_xyz', cart, customer, 200)).rejects.toThrow('Database temporary timeout');
+      expect(capturedKeys).toHaveLength(1);
+      const key1 = capturedKeys[0];
+
+      // 2. Retry with same unchanged inputs -> MUST reuse the same idempotencyKey
+      await expect(submitCheckoutOrder('shop_xyz', cart, customer, 200)).rejects.toThrow('Database temporary timeout');
+      expect(capturedKeys).toHaveLength(2);
+      expect(capturedKeys[1]).toBe(key1);
+
+      // 3. Customer modifies address -> MUST generate a new idempotencyKey
+      const modifiedCustomer = { ...customer, address: 'Street 2, Lahore' };
+      await expect(submitCheckoutOrder('shop_xyz', cart, modifiedCustomer, 200)).rejects.toThrow('Database temporary timeout');
+      expect(capturedKeys).toHaveLength(3);
+      const key2 = capturedKeys[2];
+      expect(key2).not.toBe(key1);
+
+      // 4. Retry with modified inputs -> reuses key2
+      await expect(submitCheckoutOrder('shop_xyz', cart, modifiedCustomer, 200)).rejects.toThrow('Database temporary timeout');
+      expect(capturedKeys).toHaveLength(4);
+      expect(capturedKeys[3]).toBe(key2);
+
+      // 5. Successful attempt with same inputs
+      shouldSucceed = true;
+      const result = await submitCheckoutOrder('shop_xyz', cart, modifiedCustomer, 200);
+      expect(result.orderId).toBe('ord_123');
+      expect(capturedKeys).toHaveLength(5);
+      expect(capturedKeys[4]).toBe(key2);
+
+      // 6. Next distinct order after success -> MUST generate a fresh key
+      shouldSucceed = false;
+      await expect(submitCheckoutOrder('shop_xyz', cart, modifiedCustomer, 200)).rejects.toThrow('Database temporary timeout');
+      expect(capturedKeys).toHaveLength(6);
+      expect(capturedKeys[5]).not.toBe(key2);
+    } finally {
+      global.fetch = originalFetch;
+      resetCheckoutIdempotencyForTesting();
+    }
   });
 });
