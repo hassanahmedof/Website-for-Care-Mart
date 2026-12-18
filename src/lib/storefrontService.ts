@@ -255,6 +255,56 @@ export function subscribeStorefrontCatalog(
   };
 }
 
+export interface StorefrontCatalogSnapshot {
+  shopId: string;
+  meta: StorefrontMeta | null;
+  items: StorefrontCatalogItem[];
+  fetchedAt?: string;
+}
+
+/**
+ * Fetches storefront metadata and active public catalog from the cached backend endpoint `GET /api/catalog`
+ * so visitors share a single 60-second server cache instead of opening per-visitor Firestore listeners.
+ */
+export async function fetchStorefrontCatalogSnapshot(): Promise<StorefrontCatalogSnapshot> {
+  const response = await fetch('/api/catalog', {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+    },
+  });
+
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !data || typeof data !== 'object') {
+    const errorMsg =
+      data && typeof data.error === 'string'
+        ? data.error
+        : `Failed to load catalog (HTTP ${response.status}).`;
+    throw new Error(errorMsg);
+  }
+
+  const expectedShopId = resolveShopId();
+  const safeShopId = typeof data.shopId === 'string' && data.shopId ? data.shopId : expectedShopId;
+
+  const safeMeta =
+    data.meta && typeof data.meta === 'object'
+      ? mapSafeStorefrontMeta(data.meta as Record<string, unknown>)
+      : null;
+
+  const rawItems: unknown[] = Array.isArray(data.items) ? data.items : [];
+  const safeItems = rawItems
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item: Record<string, unknown>) => mapSafeCatalogItem(String(item.id || item.productId || ''), item))
+    .filter((item: StorefrontCatalogItem) => item.ownerUid === safeShopId && item.isActive);
+
+  return {
+    shopId: safeShopId,
+    meta: safeMeta,
+    items: safeItems,
+    fetchedAt: typeof data.fetchedAt === 'string' ? data.fetchedAt : undefined,
+  };
+}
+
 /**
  * Submits checkout order through the trusted backend endpoint `POST /api/checkout`.
  * Reuses the same idempotencyKey when retrying unchanged checkout payload after failure;

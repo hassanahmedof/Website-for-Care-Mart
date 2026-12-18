@@ -5,6 +5,7 @@ import {
   mapSafeStorefrontMeta,
   subscribeStorefrontMeta,
   subscribeStorefrontCatalog,
+  fetchStorefrontCatalogSnapshot,
   submitCheckoutOrder,
   resetCheckoutIdempotencyForTesting,
   getCurrentMetaShopId,
@@ -257,6 +258,65 @@ describe('Storefront Configuration & Isolation Safety', () => {
     } finally {
       global.fetch = originalFetch;
       resetCheckoutIdempotencyForTesting();
+    }
+  });
+
+  it('fetchStorefrontCatalogSnapshot loads from /api/catalog, sanitizes items/meta, and filters inactive or cross-shop entries', async () => {
+    const originalFetch = global.fetch;
+    global.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          shopId: 'shop_xyz',
+          fetchedAt: '2026-12-18T00:00:00.000Z',
+          meta: {
+            ownerUid: 'shop_xyz',
+            shopName: 'CareMart Storefront',
+            deliveryFee: 100,
+            secretField: 'hidden',
+          },
+          items: [
+            {
+              id: 'p1',
+              ownerUid: 'shop_xyz',
+              productId: 'p1',
+              name: 'Milk Powder',
+              salePrice: 900,
+              currentStock: 10,
+              unit: 'Tin',
+              isActive: true,
+              purchaseCost: 650,
+            },
+            {
+              id: 'p2',
+              ownerUid: 'other_shop',
+              productId: 'p2',
+              name: 'Cross Shop Item',
+              salePrice: 100,
+              currentStock: 5,
+              unit: 'Pack',
+              isActive: true,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    try {
+      const snapshot = await fetchStorefrontCatalogSnapshot();
+      expect(snapshot.shopId).toBe('shop_xyz');
+      expect(snapshot.meta?.shopName).toBe('CareMart Storefront');
+      expect((snapshot.meta as any)?.secretField).toBeUndefined();
+      expect(snapshot.items).toHaveLength(1);
+      expect(snapshot.items[0].id).toBe('p1');
+      expect((snapshot.items[0] as any).purchaseCost).toBeUndefined();
+
+      global.fetch = vi.fn(async () =>
+        new Response(JSON.stringify({ error: 'Service down' }), { status: 503 })
+      );
+      await expect(fetchStorefrontCatalogSnapshot()).rejects.toThrow('Service down');
+    } finally {
+      global.fetch = originalFetch;
     }
   });
 });

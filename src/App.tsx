@@ -1,9 +1,8 @@
-import { useState, useEffect, useRef } from 'react';
-import { Loader2, Store, AlertTriangle, WifiOff } from 'lucide-react';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { Loader2, Store, AlertTriangle, WifiOff, RefreshCw } from 'lucide-react';
 import {
   discoverShopId,
-  subscribeStorefrontMeta,
-  subscribeStorefrontCatalog,
+  fetchStorefrontCatalogSnapshot,
   submitCheckoutOrder,
 } from './lib/storefrontService';
 import type {
@@ -26,7 +25,9 @@ export default function App() {
   const [isOffline, setIsOffline] = useState(
     typeof navigator !== 'undefined' ? !navigator.onLine : false
   );
-  const [isFromCache, setIsFromCache] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [refreshWarning, setRefreshWarning] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
@@ -40,6 +41,17 @@ export default function App() {
   const [stockAlertMessage, setStockAlertMessage] = useState<string | null>(null);
 
   const stockAlertTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
+  const isRefreshingRef = useRef(false);
+  const hasLoadedInitialRef = useRef(false);
+  const lastSyncedAtRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // Clean up stock alert timeout on unmount
   useEffect(() => {
@@ -94,62 +106,79 @@ export default function App() {
     };
   }, []);
 
-  // 2. Subscribe to storefront meta and public catalog when shopId is available
+  // 2. Load catalog and meta from cached GET /api/catalog (plus manual / visible-tab refresh)
+  const loadCatalogSnapshot = useCallback(async (options?: { background?: boolean }) => {
+    if (isRefreshingRef.current) return;
+    isRefreshingRef.current = true;
+    if (options?.background || hasLoadedInitialRef.current) {
+      setIsRefreshing(true);
+    }
+
+    try {
+      const snapshot = await fetchStorefrontCatalogSnapshot();
+      if (!isMountedRef.current) return;
+
+      setMeta(snapshot.meta);
+      setCatalog(snapshot.items);
+      const syncedTimestamp = snapshot.fetchedAt || new Date().toISOString();
+      setLastSyncedAt(syncedTimestamp);
+      lastSyncedAtRef.current = syncedTimestamp;
+      setRefreshWarning(null);
+      setInitError(null);
+      hasLoadedInitialRef.current = true;
+      setIsLoading(false);
+    } catch (err) {
+      if (!isMountedRef.current) return;
+      const errMsg =
+        err instanceof Error ? err.message : 'Failed to load storefront catalog.';
+      if (!hasLoadedInitialRef.current) {
+        setInitError(errMsg);
+        setIsLoading(false);
+      } else {
+        setRefreshWarning('Showing previously loaded prices and stock. Tap Refresh to sync.');
+      }
+    } finally {
+      isRefreshingRef.current = false;
+      if (isMountedRef.current) {
+        setIsRefreshing(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!shopId) return;
+    void loadCatalogSnapshot();
 
-    let loadedMeta = false;
-    let loadedCatalog = false;
-    let metaFromCache = false;
-    let catalogFromCache = false;
+    // Automatic background refresh every 90s only while the tab is visible
+    const intervalId = setInterval(() => {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        void loadCatalogSnapshot({ background: true });
+      }
+    }, 90_000);
 
-    const checkDone = () => {
-      if (loadedMeta && loadedCatalog) {
-        setIsLoading(false);
+    const handleVisibilityChange = () => {
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
+        const lastTime = lastSyncedAtRef.current ? Date.parse(lastSyncedAtRef.current) : 0;
+        if (!lastTime || Date.now() - lastTime >= 60_000) {
+          void loadCatalogSnapshot({ background: true });
+        }
       }
     };
 
-    const unsubMeta = subscribeStorefrontMeta(
-      shopId,
-      (m, fromCache) => {
-        setMeta(m);
-        metaFromCache = Boolean(fromCache);
-        setIsFromCache(metaFromCache || catalogFromCache);
-        loadedMeta = true;
-        checkDone();
-      },
-      () => {
-        loadedMeta = true;
-        checkDone();
-      }
-    );
-
-    const unsubCatalog = subscribeStorefrontCatalog(
-      shopId,
-      (items, fromCache) => {
-        setCatalog(items);
-        catalogFromCache = Boolean(fromCache);
-        setIsFromCache(metaFromCache || catalogFromCache);
-        loadedCatalog = true;
-        checkDone();
-      },
-      (err) => {
-        setInitError(err.message);
-        setIsLoading(false);
-      }
-    );
-
-    // Fallback timeout in case listeners take too long
-    const timer = setTimeout(() => {
-      setIsLoading(false);
-    }, 4000);
-
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
-      clearTimeout(timer);
-      unsubMeta();
-      unsubCatalog();
+      clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [shopId]);
+  }, [shopId, loadCatalogSnapshot]);
 
   // 3. Load cart from localStorage scoped to shopId
   useEffect(() => {
@@ -414,7 +443,15 @@ export default function App() {
           <h2 className="text-xl font-bold text-slate-900">Connection Error</h2>
           <p className="text-slate-600 text-sm leading-relaxed">{initError}</p>
           <button
-            onClick={() => window.location.reload()}
+            onClick={() => {
+              if (shopId) {
+                setInitError(null);
+                setIsLoading(true);
+                void loadCatalogSnapshot();
+              } else {
+                window.location.reload();
+              }
+            }}
             className="bg-slate-900 hover:bg-slate-800 text-white font-medium px-5 py-2.5 rounded-xl text-sm transition-colors cursor-pointer"
           >
             Retry Connection
@@ -433,9 +470,9 @@ export default function App() {
         </div>
       )}
 
-      {isFromCache && !isOffline && (
+      {refreshWarning && !isOffline && (
         <div className="bg-emerald-50 text-emerald-800 text-xs py-1 px-4 text-center border-b border-emerald-100">
-          Viewing local cache — synchronizing with live CareMart store...
+          {refreshWarning}
         </div>
       )}
 
@@ -455,6 +492,26 @@ export default function App() {
       )}
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        <div className="flex items-center justify-between text-xs text-slate-500 mb-4">
+          <span>
+            {lastSyncedAt
+              ? `Catalog updated at ${new Date(lastSyncedAt).toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}`
+              : 'Live catalog'}
+          </span>
+          <button
+            type="button"
+            onClick={() => void loadCatalogSnapshot({ background: true })}
+            disabled={isRefreshing || isOffline}
+            className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-800 disabled:opacity-50 font-medium transition-colors cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+            <span>{isRefreshing ? 'Refreshing...' : 'Refresh catalog'}</span>
+          </button>
+        </div>
+
         <ProductGrid
           products={catalog}
           searchQuery={searchQuery}

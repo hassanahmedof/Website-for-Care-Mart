@@ -4,6 +4,7 @@ import {
   createCheckoutApp,
   resetRateLimitsForTesting,
   resetIdempotencyCacheForTesting,
+  resetCatalogCacheForTesting,
 } from '../../server';
 
 const SHOP_ID = 'XHLzbHR864a7pEIyGk7sNfcUZYx2';
@@ -108,6 +109,7 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
   beforeEach(() => {
     resetRateLimitsForTesting();
     resetIdempotencyCacheForTesting();
+    resetCatalogCacheForTesting();
   });
 
   afterEach(async () => {
@@ -540,5 +542,154 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
     expect(res.status).toBe(403);
     const data = await res.json();
     expect(data.error).toMatch(/Forbidden/);
+  });
+
+  it('serves GET /api/catalog with 60s Cache-Control, safe public fields, in-memory TTL caching, and in-flight deduplication while checkout stays uncached', async () => {
+    const started = await startTestServer();
+    server = started.server;
+
+    let metaFetchCount = 0;
+    let runQueryCount = 0;
+    let singleDocFetchCount = 0;
+    let releaseQueryGate!: () => void;
+    const queryGate = new Promise<void>((resolve) => {
+      releaseQueryGate = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = String(input);
+        if (urlStr.startsWith(started.serverUrl)) {
+          return originalFetch(input, init);
+        }
+
+        if (urlStr.includes('/storefront/meta')) {
+          metaFetchCount++;
+          return new Response(
+            JSON.stringify({
+              fields: {
+                ownerUid: { stringValue: SHOP_ID },
+                shopName: { stringValue: 'CareMart Express' },
+                phone: { stringValue: '0300-1112223' },
+                address: { stringValue: 'Karachi' },
+                deliveryFee: { integerValue: '150' },
+                freeDeliveryThreshold: { integerValue: '3000' },
+                secretInternalKey: { stringValue: 'should_not_leak' },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (urlStr.includes(':runQuery')) {
+          runQueryCount++;
+          await queryGate;
+          return new Response(
+            JSON.stringify([
+              {
+                document: {
+                  name: `projects/proj/databases/db/documents/shops/${SHOP_ID}/storefrontCatalog/prod_public_1`,
+                  fields: {
+                    ownerUid: { stringValue: SHOP_ID },
+                    productId: { stringValue: 'prod_public_1' },
+                    name: { stringValue: 'Vitamin C Syrup' },
+                    category: { stringValue: 'Pharmacy' },
+                    brand: { stringValue: 'CareLab' },
+                    salePrice: { integerValue: '350' },
+                    currentStock: { integerValue: '20' },
+                    unit: { stringValue: 'Bottle' },
+                    baseUnit: { stringValue: 'Bottle' },
+                    image: { stringValue: 'https://example.com/vitc.jpg' },
+                    isActive: { booleanValue: true },
+                    purchaseCost: { integerValue: '220' },
+                    supplierName: { stringValue: 'Private Supplier' },
+                  },
+                },
+              },
+              {
+                document: {
+                  name: `projects/proj/databases/db/documents/shops/${SHOP_ID}/storefrontCatalog/prod_inactive_2`,
+                  fields: {
+                    ownerUid: { stringValue: SHOP_ID },
+                    productId: { stringValue: 'prod_inactive_2' },
+                    name: { stringValue: 'Hidden Item' },
+                    salePrice: { integerValue: '100' },
+                    currentStock: { integerValue: '5' },
+                    unit: { stringValue: 'Pack' },
+                    isActive: { booleanValue: false },
+                  },
+                },
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (urlStr.includes('/storefrontCatalog/prod_public_1')) {
+          singleDocFetchCount++;
+          // Simulate live price increase in Firestore (400 vs stale cached 350)
+          return createCatalogDocResponse('prod_public_1', {
+            salePrice: 400,
+            currentStock: 10,
+            unit: 'Bottle',
+          });
+        }
+
+        if (urlStr.includes(':commit')) {
+          return new Response(JSON.stringify({ writeResults: [] }), { status: 200 });
+        }
+
+        return new Response('Not Found', { status: 404 });
+      })
+    );
+
+    // 1. Fire 5 concurrent GET /api/catalog requests -> must deduplicate to 1 Firestore read cycle
+    const concurrentReqs = Promise.all(
+      Array.from({ length: 5 }, () => fetch(`${started.serverUrl}/api/catalog`))
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    releaseQueryGate();
+    const responses = await concurrentReqs;
+
+    expect(metaFetchCount).toBe(1);
+    expect(runQueryCount).toBe(1);
+
+    for (const r of responses) {
+      expect(r.status).toBe(200);
+      expect(r.headers.get('cache-control')).toBe('public, max-age=60, s-maxage=60');
+      const json = await r.json();
+      expect(json.shopId).toBe(SHOP_ID);
+      expect(json.meta.shopName).toBe('CareMart Express');
+      expect(json.meta.secretInternalKey).toBeUndefined();
+      expect(json.items).toHaveLength(1);
+      expect(json.items[0].id).toBe('prod_public_1');
+      expect(json.items[0].image).toBe('https://example.com/vitc.jpg');
+      expect(json.items[0].purchaseCost).toBeUndefined();
+      expect(json.items[0].supplierName).toBeUndefined();
+    }
+
+    // 2. Subsequent GET /api/catalog within 60s -> served from memory with zero Firestore reads
+    const cachedRes = await fetch(`${started.serverUrl}/api/catalog`);
+    expect(cachedRes.status).toBe(200);
+    expect(metaFetchCount).toBe(1);
+    expect(runQueryCount).toBe(1);
+
+    // 3. POST /api/checkout must NOT trust cached catalog/meta -> performs fresh Firestore reads
+    const checkoutRes = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        shopId: SHOP_ID,
+        idempotencyKey: `fresh_checkout_${Date.now()}`,
+        customer: { name: 'Amina Tariq', phone: '03001112233', address: 'Model Town, Lahore' },
+        items: [{ productId: 'prod_public_1', unitName: 'Bottle', quantity: 2 }],
+      }),
+    });
+    expect(checkoutRes.status).toBe(200);
+    const checkoutJson = await checkoutRes.json();
+    expect(singleDocFetchCount).toBe(1);
+    expect(metaFetchCount).toBe(2);
+    expect(checkoutJson.subtotal).toBe(800); // 2 * 400 (live price), NOT 700 (cached price)
   });
 });

@@ -100,6 +100,7 @@ interface CatalogPackagingUnit {
   conversionQty: number;
   allowSale: boolean;
   salePrice: number;
+  isDefaultSale?: boolean;
 }
 
 interface AuthoritativeCatalogItem {
@@ -114,13 +115,37 @@ interface AuthoritativeCatalogItem {
   unit: string;
   baseUnit: string;
   packagingUnits: CatalogPackagingUnit[];
+  image: string;
   isActive: boolean;
 }
 
 interface AuthoritativeStorefrontMeta {
+  ownerUid: string;
+  shopName: string;
+  phone: string;
+  address: string;
+  currency: 'PKR';
   deliveryFee: number;
   freeDeliveryThreshold?: number;
-  shopName: string;
+}
+
+export interface PublicCatalogSnapshotResponse {
+  shopId: string;
+  meta: AuthoritativeStorefrontMeta | null;
+  items: AuthoritativeCatalogItem[];
+  fetchedAt: string;
+}
+
+const CATALOG_CACHE_TTL_MS = 60_000;
+let cachedCatalogEntry: {
+  expiresAt: number;
+  data: PublicCatalogSnapshotResponse;
+} | null = null;
+let inFlightCatalogPromise: Promise<PublicCatalogSnapshotResponse> | null = null;
+
+export function resetCatalogCacheForTesting() {
+  cachedCatalogEntry = null;
+  inFlightCatalogPromise = null;
 }
 
 interface ValidatedOrderLine {
@@ -164,6 +189,7 @@ function parseCatalogDocument(docId: string, f: Record<string, any>): Authoritat
           conversionQty: Math.max(1, Number(pf.conversionQty?.integerValue || pf.conversionQty?.doubleValue || 1)),
           allowSale: Boolean(pf.allowSale?.booleanValue),
           salePrice: Math.max(0, Number(pf.salePrice?.integerValue || pf.salePrice?.doubleValue || 0)),
+          isDefaultSale: Boolean(pf.isDefaultSale?.booleanValue),
         });
       }
     }
@@ -181,6 +207,7 @@ function parseCatalogDocument(docId: string, f: Record<string, any>): Authoritat
     unit: String(f.unit?.stringValue || 'Piece'),
     baseUnit: String(f.baseUnit?.stringValue || f.unit?.stringValue || 'Piece'),
     packagingUnits,
+    image: String(f.image?.stringValue || ''),
     isActive: Boolean(f.isActive?.booleanValue),
   };
 }
@@ -234,8 +261,22 @@ async function fetchAuthoritativeCatalogItems(
   return catalogMap;
 }
 
+function parseMetaFields(shopId: string, f: Record<string, any>): AuthoritativeStorefrontMeta {
+  return {
+    ownerUid: String(f.ownerUid?.stringValue || shopId).trim(),
+    shopName: String(f.shopName?.stringValue || 'CareMart Storefront'),
+    phone: String(f.phone?.stringValue || ''),
+    address: String(f.address?.stringValue || ''),
+    currency: 'PKR',
+    deliveryFee: Math.max(0, Number(f.deliveryFee?.integerValue || f.deliveryFee?.doubleValue || 0)),
+    freeDeliveryThreshold: f.freeDeliveryThreshold
+      ? Math.max(0, Number(f.freeDeliveryThreshold.integerValue || f.freeDeliveryThreshold.doubleValue || 0))
+      : undefined,
+  };
+}
+
 /**
- * Authoritatively retrieves storefront meta. Fails if fetch fails (no deliveryFee: 0 fallback).
+ * Authoritatively retrieves storefront meta for checkout. Fails if fetch fails (no deliveryFee: 0 fallback).
  */
 async function fetchAuthoritativeMeta(shopId: string): Promise<AuthoritativeStorefrontMeta> {
   const keyQuery = API_KEY ? `?key=${encodeURIComponent(API_KEY)}` : '';
@@ -246,14 +287,138 @@ async function fetchAuthoritativeMeta(shopId: string): Promise<AuthoritativeStor
     throw new Error(`Failed to fetch storefront metadata: ${response.status} ${errText}`);
   }
   const data = (await response.json()) as { fields?: Record<string, any> };
-  const f = data.fields || {};
-  return {
-    deliveryFee: Math.max(0, Number(f.deliveryFee?.integerValue || f.deliveryFee?.doubleValue || 0)),
-    freeDeliveryThreshold: f.freeDeliveryThreshold
-      ? Math.max(0, Number(f.freeDeliveryThreshold.integerValue || f.freeDeliveryThreshold.doubleValue || 0))
-      : undefined,
-    shopName: String(f.shopName?.stringValue || 'CareMart Storefront'),
-  };
+  return parseMetaFields(shopId, data.fields || {});
+}
+
+/**
+ * Retrieves public storefront metadata for the cached catalog endpoint (returns null if not yet created).
+ */
+async function fetchPublicMeta(shopId: string): Promise<AuthoritativeStorefrontMeta | null> {
+  const keyQuery = API_KEY ? `?key=${encodeURIComponent(API_KEY)}` : '';
+  const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/shops/${shopId}/storefront/meta${keyQuery}`;
+  const response = await fetch(url);
+  if (response.status === 404) {
+    return null;
+  }
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`Failed to fetch public storefront metadata: ${response.status} ${errText}`);
+  }
+  const data = (await response.json()) as { fields?: Record<string, any> };
+  if (!data.fields) {
+    return null;
+  }
+  return parseMetaFields(shopId, data.fields);
+}
+
+/**
+ * Queries active public storefront catalog documents (`ownerUid == shopId && isActive == true`).
+ */
+async function fetchActivePublicCatalogItems(shopId: string): Promise<AuthoritativeCatalogItem[]> {
+  const keyQuery = API_KEY ? `?key=${encodeURIComponent(API_KEY)}` : '';
+  const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/shops/${shopId}:runQuery${keyQuery}`;
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: 'storefrontCatalog' }],
+        where: {
+          compositeFilter: {
+            op: 'AND',
+            filters: [
+              {
+                fieldFilter: {
+                  field: { fieldPath: 'ownerUid' },
+                  op: 'EQUAL',
+                  value: { stringValue: shopId },
+                },
+              },
+              {
+                fieldFilter: {
+                  field: { fieldPath: 'isActive' },
+                  op: 'EQUAL',
+                  value: { booleanValue: true },
+                },
+              },
+            ],
+          },
+        },
+        limit: 500,
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`Failed to fetch public storefront catalog: ${response.status} ${errText}`);
+  }
+
+  const rows = (await response.json()) as Array<{
+    document?: { name?: string; fields?: Record<string, any> };
+  }>;
+
+  if (!Array.isArray(rows)) {
+    return [];
+  }
+
+  const items: AuthoritativeCatalogItem[] = [];
+  for (const row of rows) {
+    if (!row.document?.fields) continue;
+    const docId = row.document.name ? row.document.name.split('/').pop() || '' : '';
+    if (!docId) continue;
+    const parsed = parseCatalogDocument(docId, row.document.fields);
+    if (parsed.ownerUid === shopId && parsed.isActive) {
+      items.push(parsed);
+    }
+  }
+
+  return items;
+}
+
+/**
+ * Returns the cached public catalog + metadata (60s TTL) with in-flight request deduplication
+ * so concurrent visitors trigger at most 1 Firestore read cycle.
+ */
+async function getCachedPublicCatalog(): Promise<PublicCatalogSnapshotResponse> {
+  const now = Date.now();
+  if (cachedCatalogEntry && cachedCatalogEntry.expiresAt > now) {
+    return cachedCatalogEntry.data;
+  }
+
+  if (inFlightCatalogPromise) {
+    return inFlightCatalogPromise;
+  }
+
+  inFlightCatalogPromise = (async () => {
+    const [meta, items] = await Promise.all([
+      fetchPublicMeta(CONFIGURED_SHOP_ID),
+      fetchActivePublicCatalogItems(CONFIGURED_SHOP_ID),
+    ]);
+
+    const snapshot: PublicCatalogSnapshotResponse = {
+      shopId: CONFIGURED_SHOP_ID,
+      meta,
+      items,
+      fetchedAt: new Date().toISOString(),
+    };
+
+    cachedCatalogEntry = {
+      expiresAt: Date.now() + CATALOG_CACHE_TTL_MS,
+      data: snapshot,
+    };
+
+    return snapshot;
+  })();
+
+  try {
+    return await inFlightCatalogPromise;
+  } finally {
+    inFlightCatalogPromise = null;
+  }
 }
 
 class OrderAlreadyExistsError extends Error {
@@ -375,6 +540,21 @@ export function createCheckoutApp() {
         shopId: CONFIGURED_SHOP_ID,
       },
     });
+  });
+
+  // Cached public catalog & storefront metadata endpoint (60s TTL + in-flight deduplication)
+  app.get('/api/catalog', async (_req: Request, res: Response): Promise<void> => {
+    try {
+      const snapshot = await getCachedPublicCatalog();
+      res.set('Cache-Control', 'public, max-age=60, s-maxage=60');
+      res.status(200).json(snapshot);
+    } catch (err) {
+      console.error('[Server Catalog] Failed to load public storefront catalog:', err);
+      res.set('Cache-Control', 'no-store');
+      res.status(503).json({
+        error: 'Unable to load storefront catalog at this time. Please try again shortly.',
+      });
+    }
   });
 
   // Authoritative Checkout Endpoint
