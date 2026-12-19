@@ -1,24 +1,49 @@
-import React, { useState } from 'react';
-import { ShoppingBag, Search, Phone, X, ShieldCheck } from 'lucide-react';
-import type { StorefrontMeta } from '../types/storefront';
+import React, { useState, useRef, useEffect, useMemo, useDeferredValue } from 'react';
+import { ShoppingBag, Search, Phone, X, ShieldCheck, Tag, Sparkles } from 'lucide-react';
+import type { StorefrontCatalogItem, StorefrontMeta } from '../types/storefront';
 import { computeStorefrontDeliverySummary } from './CheckoutModal';
 
 interface HeaderProps {
   meta: StorefrontMeta | null;
+  catalog: StorefrontCatalogItem[];
   searchQuery: string;
   onSearchChange: (q: string) => void;
   cartCount: number;
   onOpenCart: () => void;
 }
 
+function normalizeSearchText(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+interface SearchSuggestionItem {
+  id: string;
+  type: 'product' | 'brand' | 'category';
+  title: string;
+  subtitle?: string;
+  price?: number;
+  unit?: string;
+  inStock: boolean;
+}
+
 export const Header: React.FC<HeaderProps> = ({
   meta,
+  catalog,
   searchQuery,
   onSearchChange,
   cartCount,
   onOpenCart,
 }) => {
   const [logoFailed, setLogoFailed] = useState(false);
+  const [isFocused, setIsFocused] = useState(false);
+  const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  const deferredQuery = useDeferredValue(searchQuery);
 
   const { deliveryFeeSetting, freeThreshold } = computeStorefrontDeliverySummary(0, meta);
   const deliveryMessage =
@@ -29,6 +54,280 @@ export const Header: React.FC<HeaderProps> = ({
       : `Delivery Rs. ${deliveryFeeSetting.toLocaleString()}`;
 
   const brandName = meta?.shopName || 'Hifazat Kids & Hygiene Care';
+
+  // Extract popular categories for empty-state suggestion chips (up to 5)
+  const popularCategories = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const p of catalog) {
+      if (p.isActive && p.category) {
+        counts.set(p.category, (counts.get(p.category) || 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 5)
+      .map(([cat]) => cat);
+  }, [catalog]);
+
+  // Compute suggestions (max 6 total: up to 2 quick filter chips + product matches)
+  const suggestions = useMemo<SearchSuggestionItem[]>(() => {
+    const trimmed = deferredQuery.trim();
+    const normQ = normalizeSearchText(trimmed);
+    const queryTokens = normQ ? normQ.split(' ') : [];
+
+    const activeProducts = catalog.filter((p) => p.isActive);
+
+    if (queryTokens.length === 0) {
+      // When empty and focused, show up to 6 popular products or quick items
+      return activeProducts.slice(0, 6).map((p) => ({
+        id: p.id,
+        type: 'product' as const,
+        title: p.name,
+        subtitle: [p.brand, p.category].filter(Boolean).join(' · '),
+        price: Number(p.salePrice) || 0,
+        unit: p.baseUnit || p.unit || 'Piece',
+        inStock: (Number(p.currentStock) || 0) > 0,
+      }));
+    }
+
+    // Match brands & categories first (up to 2)
+    const matchingBrands = new Set<string>();
+    const matchingCategories = new Set<string>();
+    for (const p of activeProducts) {
+      if (p.brand && normalizeSearchText(p.brand).includes(normQ)) {
+        matchingBrands.add(p.brand);
+      }
+      if (p.category && normalizeSearchText(p.category).includes(normQ)) {
+        matchingCategories.add(p.category);
+      }
+    }
+
+    const brandCategoryItems: SearchSuggestionItem[] = [];
+    for (const cat of matchingCategories) {
+      if (brandCategoryItems.length < 2) {
+        brandCategoryItems.push({
+          id: `cat-${cat}`,
+          type: 'category',
+          title: cat,
+          subtitle: 'Category',
+          inStock: true,
+        });
+      }
+    }
+    for (const b of matchingBrands) {
+      if (brandCategoryItems.length < 2) {
+        brandCategoryItems.push({
+          id: `brand-${b}`,
+          type: 'brand',
+          title: b,
+          subtitle: 'Brand',
+          inStock: true,
+        });
+      }
+    }
+
+    // Match products with multi-token support
+    const scoredProducts: { product: StorefrontCatalogItem; score: number }[] = [];
+    for (const p of activeProducts) {
+      const normName = normalizeSearchText(p.name || '');
+      const normBrand = normalizeSearchText(p.brand || '');
+      const normCategory = normalizeSearchText(p.category || '');
+      const combined = `${normName} ${normBrand} ${normCategory}`;
+
+      let allMatch = true;
+      let tokenScore = 0;
+      for (const tok of queryTokens) {
+        if (!combined.includes(tok)) {
+          allMatch = false;
+          break;
+        }
+        if (normName.includes(tok)) tokenScore += 25;
+        else tokenScore += 10;
+      }
+      if (!allMatch) continue;
+
+      let score = tokenScore;
+      if (normName.includes(normQ)) score += 100;
+      scoredProducts.push({ product: p, score });
+    }
+
+    scoredProducts.sort((a, b) => {
+      const aStock = (Number(a.product.currentStock) || 0) > 0 ? 1 : 0;
+      const bStock = (Number(b.product.currentStock) || 0) > 0 ? 1 : 0;
+      if (aStock !== bStock) return bStock - aStock;
+      return b.score - a.score;
+    });
+
+    const productItems: SearchSuggestionItem[] = scoredProducts.slice(0, 6).map(({ product: p }) => ({
+      id: p.id,
+      type: 'product',
+      title: p.name,
+      subtitle: [p.brand, p.category].filter(Boolean).join(' · '),
+      price: Number(p.salePrice) || 0,
+      unit: p.baseUnit || p.unit || 'Piece',
+      inStock: (Number(p.currentStock) || 0) > 0,
+    }));
+
+    const combined = [...brandCategoryItems, ...productItems];
+    return combined.slice(0, 6);
+  }, [catalog, deferredQuery]);
+
+  // Handle clicking a suggestion
+  const handleSelectSuggestion = (item: SearchSuggestionItem) => {
+    onSearchChange(item.title);
+    setIsFocused(false);
+    setHighlightedIndex(-1);
+    const mainEl = document.querySelector('main');
+    if (mainEl) {
+      mainEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
+  // Close dropdown on outside click
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setIsFocused(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, []);
+
+  const handleKeyDown = (e: React.KeyboardEvent, _isMobile?: boolean) => {
+    if (!isFocused || suggestions.length === 0) {
+      if (e.key === 'Enter') {
+        setIsFocused(false);
+        const mainEl = document.querySelector('main');
+        if (mainEl) mainEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      return;
+    }
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setHighlightedIndex((prev) => (prev < suggestions.length - 1 ? prev + 1 : 0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHighlightedIndex((prev) => (prev > 0 ? prev - 1 : suggestions.length - 1));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (highlightedIndex >= 0 && highlightedIndex < suggestions.length) {
+        handleSelectSuggestion(suggestions[highlightedIndex]);
+      } else {
+        setIsFocused(false);
+        const mainEl = document.querySelector('main');
+        if (mainEl) mainEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    } else if (e.key === 'Escape') {
+      setIsFocused(false);
+      setHighlightedIndex(-1);
+    }
+  };
+
+  const renderDropdownContent = () => {
+    if (!isFocused) return null;
+    const showPopularCategories = searchQuery.trim().length === 0 && popularCategories.length > 0;
+
+    if (suggestions.length === 0 && !showPopularCategories) return null;
+
+    return (
+      <div
+        id="search-suggestions-listbox"
+        role="listbox"
+        className="absolute left-0 right-0 top-full mt-2 bg-white border border-[#EFE7E2] rounded-2xl shadow-xl overflow-hidden z-50 animate-in fade-in-50 duration-150"
+      >
+        {showPopularCategories && (
+          <div className="p-3 bg-[#FFF7F4] border-b border-[#EFE7E2] space-y-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#6B6862]">
+              <Sparkles className="w-3.5 h-3.5 text-[#F46353]" /> Popular Categories
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {popularCategories.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    handleSelectSuggestion({
+                      id: `pop-${cat}`,
+                      type: 'category',
+                      title: cat,
+                      inStock: true,
+                    });
+                  }}
+                  className="min-h-[36px] text-xs font-semibold px-3 py-1.5 rounded-full bg-white text-[#43423E] border border-[#EFE7E2] hover:bg-[#FCECE5] hover:text-[#C93B2C] hover:border-[#C93B2C]/40 transition-colors cursor-pointer"
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {suggestions.length > 0 && (
+          <div className="py-1.5">
+            {searchQuery.trim().length > 0 && (
+              <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-[#6B6862]">
+                Suggestions ({suggestions.length})
+              </div>
+            )}
+            {suggestions.map((item, idx) => {
+              const isSelected = idx === highlightedIndex;
+              return (
+                <div
+                  key={item.id}
+                  role="option"
+                  aria-selected={isSelected}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    handleSelectSuggestion(item);
+                  }}
+                  onMouseEnter={() => setHighlightedIndex(idx)}
+                  className={`min-h-[44px] px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
+                    isSelected ? 'bg-[#FFF7F4] text-[#C93B2C]' : 'hover:bg-[#FFF7F4] text-[#43423E]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-7 h-7 rounded-lg bg-[#FCECE5] text-[#F46353] flex items-center justify-center shrink-0">
+                      {item.type === 'category' ? (
+                        <Tag className="w-3.5 h-3.5" />
+                      ) : item.type === 'brand' ? (
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5" />
+                      )}
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold truncate leading-snug">{item.title}</p>
+                      {item.subtitle && (
+                        <p className="text-[11px] text-[#6B6862] truncate">{item.subtitle}</p>
+                      )}
+                    </div>
+                  </div>
+
+                  {item.price !== undefined && (
+                    <div className="flex items-center gap-2 shrink-0 tabular-nums">
+                      <span className="text-xs sm:text-sm font-bold text-[#43423E]">
+                        Rs. {item.price.toLocaleString()}
+                      </span>
+                      {!item.inStock && (
+                        <span className="text-[10px] bg-[#43423E] text-white font-medium px-1.5 py-0.5 rounded">
+                          Sold Out
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <header className="sticky top-0 z-30 bg-white border-b border-[#EFE7E2]">
@@ -96,25 +395,34 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </button>
 
-        {/* Desktop Search Bar */}
-        <div className="flex-1 max-w-xl hidden md:block">
+        {/* Desktop Search Bar with Auto-Suggestion Dropdown */}
+        <div ref={containerRef} className="flex-1 max-w-xl hidden md:block relative">
           <div className="relative">
             <Search
               className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#6B6862] pointer-events-none"
               aria-hidden="true"
             />
             <input
-              type="search"
+              type="text"
+              inputMode="search"
+              enterKeyHint="search"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
+              onFocus={() => setIsFocused(true)}
+              onKeyDown={handleKeyDown}
               placeholder="Search diapers, wipes, baby care, hygiene..."
               aria-label="Search products"
+              aria-expanded={isFocused}
+              aria-controls="search-suggestions-listbox"
               className="w-full min-h-[42px] bg-[#FFF7F4] border border-[#EFE7E2] rounded-xl pl-10 pr-10 py-2 text-sm text-[#43423E] placeholder:text-[#6B6862] focus:outline-hidden focus:bg-white focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors"
             />
             {searchQuery && (
               <button
                 type="button"
-                onClick={() => onSearchChange('')}
+                onClick={() => {
+                  onSearchChange('');
+                  setHighlightedIndex(-1);
+                }}
                 aria-label="Clear search"
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-[#6B6862] hover:text-[#43423E] hover:bg-[#FCECE5] transition-colors cursor-pointer"
               >
@@ -122,6 +430,7 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             )}
           </div>
+          {renderDropdownContent()}
         </div>
 
         {/* Cart / Bag Trigger */}
@@ -143,8 +452,8 @@ export const Header: React.FC<HeaderProps> = ({
         </button>
       </div>
 
-      {/* Compact Mobile Search Bar */}
-      <div className="px-4 pb-2.5 md:hidden">
+      {/* Compact Mobile Search Bar with Auto-Suggestion Dropdown */}
+      <div className="px-4 pb-2.5 md:hidden relative">
         <div className="relative">
           <Search
             className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#6B6862] pointer-events-none"
@@ -154,14 +463,21 @@ export const Header: React.FC<HeaderProps> = ({
             type="search"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
+            onFocus={() => setIsFocused(true)}
+            onKeyDown={(e) => handleKeyDown(e, true)}
             placeholder="Search baby care, diapers, wipes..."
             aria-label="Search products"
+            aria-expanded={isFocused}
+            aria-controls="mobile-search-listbox"
             className="w-full min-h-[42px] bg-[#FFF7F4] border border-[#EFE7E2] rounded-xl pl-10 pr-10 py-2 text-sm text-[#43423E] placeholder:text-[#6B6862] focus:outline-hidden focus:bg-white focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors"
           />
           {searchQuery && (
             <button
               type="button"
-              onClick={() => onSearchChange('')}
+              onClick={() => {
+                onSearchChange('');
+                setHighlightedIndex(-1);
+              }}
               aria-label="Clear search"
               className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-[#6B6862] hover:text-[#43423E] hover:bg-[#FCECE5] transition-colors cursor-pointer"
             >
@@ -169,7 +485,9 @@ export const Header: React.FC<HeaderProps> = ({
             </button>
           )}
         </div>
+        {renderDropdownContent()}
       </div>
     </header>
   );
 };
+

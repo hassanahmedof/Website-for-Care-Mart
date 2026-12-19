@@ -6,6 +6,9 @@ import {
   Truck,
   Phone,
   SlidersHorizontal,
+  ArrowUpDown,
+  X,
+  Tag,
 } from 'lucide-react';
 import type { StorefrontCatalogItem, StorefrontMeta } from '../types/storefront';
 import { ProductCard } from './ProductCard';
@@ -23,6 +26,8 @@ interface ProductGridProps {
     qty: number
   ) => void;
 }
+
+type SortOption = 'featured' | 'price-low' | 'price-high' | 'stock-first';
 
 const PAGE_SIZE = 12;
 
@@ -42,6 +47,7 @@ interface IndexedProduct {
   normCategory: string;
   combined: string;
   inStock: boolean;
+  basePrice: number;
 }
 
 export const ProductGrid: React.FC<ProductGridProps> = ({
@@ -53,6 +59,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [selectedBrand, setSelectedBrand] = useState<string>('All');
+  const [sortBy, setSortBy] = useState<SortOption>('featured');
   const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
 
   // Defer filtering while typing so budget phones keep input INP crisp
@@ -82,6 +89,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
         normCategory,
         combined,
         inStock: (Number(p.currentStock) || 0) > 0,
+        basePrice: Number(p.salePrice) || 0,
       });
     }
     return active;
@@ -103,18 +111,26 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
 
   // Reset category if catalog refreshes and removes it
   useEffect(() => {
-    if (selectedCategory !== 'All' && !categoryCounts.has(selectedCategory)) {
-      setSelectedCategory('All');
-      setSelectedBrand('All');
+    if (selectedCategory !== 'All') {
+      const exists = categories.some(
+        (c) => c.toLowerCase() === selectedCategory.toLowerCase()
+      );
+      if (!exists) {
+        setSelectedCategory('All');
+        setSelectedBrand('All');
+      }
     }
-  }, [selectedCategory, categoryCounts]);
+  }, [selectedCategory, categories]);
 
-  // Available brands strictly derived from active products matching selectedCategory
+  // Available brands strictly derived from active products matching selectedCategory (case-insensitive check)
   const { brands, brandCounts, categoryTotal } = useMemo(() => {
     const counts = new Map<string, number>();
     let total = 0;
     for (const entry of indexedProducts) {
-      if (selectedCategory !== 'All' && entry.product.category !== selectedCategory) {
+      if (
+        selectedCategory !== 'All' &&
+        entry.product.category.trim().toLowerCase() !== selectedCategory.trim().toLowerCase()
+      ) {
         continue;
       }
       total += 1;
@@ -131,87 +147,69 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
 
   // Auto-reset brand if switching categories leaves previous brand unavailable
   useEffect(() => {
-    if (selectedBrand !== 'All' && !brandCounts.has(selectedBrand)) {
-      setSelectedBrand('All');
+    if (selectedBrand !== 'All') {
+      const exists = brands.some(
+        (b) => b.toLowerCase() === selectedBrand.toLowerCase()
+      );
+      if (!exists) {
+        setSelectedBrand('All');
+      }
     }
-  }, [selectedBrand, brandCounts]);
+  }, [selectedBrand, brands]);
 
-  // Reset pagination when search query changes
+  // Reset pagination when search query or filters change
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [deferredQuery]);
+  }, [deferredQuery, selectedCategory, selectedBrand, sortBy]);
 
-  // Multi-token ANY-order matching with relevance + stock ranking
+  // Filter and sort products client-side
   const filteredProducts = useMemo(() => {
     const normQuery = normalizeSearchText(deferredQuery);
     const queryTokens = normQuery ? normQuery.split(' ') : [];
+    const normSelCat = selectedCategory === 'All' ? 'all' : selectedCategory.trim().toLowerCase();
+    const normSelBrand = selectedBrand === 'All' ? 'all' : selectedBrand.trim().toLowerCase();
 
-    if (queryTokens.length === 0) {
-      const matched: IndexedProduct[] = [];
-      for (const entry of indexedProducts) {
-        if (selectedCategory !== 'All' && entry.product.category !== selectedCategory) continue;
-        if (selectedBrand !== 'All' && entry.product.brand !== selectedBrand) continue;
-        matched.push(entry);
-      }
-      matched.sort((a, b) => {
-        if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
-        return a.normName.localeCompare(b.normName);
-      });
-      return matched.map((e) => e.product);
-    }
+    const matched: IndexedProduct[] = [];
 
-    const scored: { entry: IndexedProduct; score: number }[] = [];
     for (const entry of indexedProducts) {
-      if (selectedCategory !== 'All' && entry.product.category !== selectedCategory) continue;
-      if (selectedBrand !== 'All' && entry.product.brand !== selectedBrand) continue;
+      if (normSelCat !== 'all' && entry.product.category.trim().toLowerCase() !== normSelCat) {
+        continue;
+      }
+      if (normSelBrand !== 'all' && entry.product.brand.trim().toLowerCase() !== normSelBrand) {
+        continue;
+      }
 
-      let allMatch = true;
-      let tokenScore = 0;
-      let allTokensInName = true;
-
-      for (const tok of queryTokens) {
-        if (!entry.combined.includes(tok)) {
-          allMatch = false;
-          break;
-        }
-        if (entry.nameTokens.some((nt) => nt.startsWith(tok))) {
-          tokenScore += 40;
-        } else if (entry.normName.includes(tok)) {
-          tokenScore += 25;
-        } else {
-          allTokensInName = false;
-          if (entry.normBrand.includes(tok) || entry.normCategory.includes(tok)) {
-            tokenScore += 15;
-          } else {
-            tokenScore += 8;
+      if (queryTokens.length > 0) {
+        let allMatch = true;
+        for (const tok of queryTokens) {
+          if (!entry.combined.includes(tok)) {
+            allMatch = false;
+            break;
           }
         }
+        if (!allMatch) continue;
       }
 
-      if (!allMatch) continue;
-
-      let score = tokenScore;
-      if (entry.normName === normQuery) {
-        score += 1000;
-      } else if (entry.normName.startsWith(normQuery)) {
-        score += 600;
-      } else if (entry.normName.includes(normQuery)) {
-        score += 400;
-      } else if (allTokensInName) {
-        score += 250;
-      }
-
-      scored.push({ entry, score });
+      matched.push(entry);
     }
 
-    scored.sort((a, b) => {
-      if (a.entry.inStock !== b.entry.inStock) return a.entry.inStock ? -1 : 1;
-      if (b.score !== a.score) return b.score - a.score;
-      return a.entry.normName.localeCompare(b.entry.normName);
+    // Sort products
+    matched.sort((a, b) => {
+      if (sortBy === 'price-low') {
+        if (a.basePrice !== b.basePrice) return a.basePrice - b.basePrice;
+      } else if (sortBy === 'price-high') {
+        if (a.basePrice !== b.basePrice) return b.basePrice - a.basePrice;
+      } else if (sortBy === 'stock-first') {
+        if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
+      }
+
+      // Default / featured ranking: in-stock first, then alphabetical
+      if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
+      return a.normName.localeCompare(b.normName);
     });
 
-    return scored.map((s) => s.entry.product);
-  }, [indexedProducts, deferredQuery, selectedCategory, selectedBrand]);
+    return matched.map((e) => e.product);
+  }, [indexedProducts, deferredQuery, selectedCategory, selectedBrand, sortBy]);
 
   const displayedProducts = useMemo(() => {
     return filteredProducts.slice(0, visibleCount);
@@ -225,6 +223,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
   const handleResetFilters = useCallback(() => {
     setSelectedCategory('All');
     setSelectedBrand('All');
+    setSortBy('featured');
     setVisibleCount(PAGE_SIZE);
     if (onClearSearch) {
       onClearSearch();
@@ -270,9 +269,9 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
         </div>
       </section>
 
-      {/* Filter Tabs & Category Bar */}
-      <div className="space-y-3">
-        <div className="flex items-center justify-between gap-4">
+      {/* Filter Toolbar & Category Bar */}
+      <div className="space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-baseline gap-2.5 min-w-0">
             <h2 className="font-display text-lg sm:text-xl font-bold text-[#43423E] tracking-tight whitespace-nowrap truncate">
               {selectedCategory === 'All' ? 'Shop All' : selectedCategory}
@@ -283,95 +282,169 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
             </span>
           </div>
 
-          {hasActiveFilters && (
-            <button
-              type="button"
-              onClick={handleResetFilters}
-              className="text-xs font-semibold text-[#C93B2C] hover:text-[#B03022] whitespace-nowrap shrink-0 cursor-pointer focus:outline-hidden focus-visible:underline"
+          {/* Brand & Sort Select Dropdowns Toolbar */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Brand Dropdown */}
+            {brands.length > 2 && (
+              <div className="relative min-w-[130px]">
+                <label htmlFor="brand-select" className="sr-only">
+                  Filter by Brand
+                </label>
+                <select
+                  id="brand-select"
+                  value={selectedBrand}
+                  onChange={(e) => setSelectedBrand(e.target.value)}
+                  className="w-full min-h-[40px] bg-white border border-[#EFE7E2] hover:border-[#DFD2CA] rounded-xl px-3 pr-8 text-xs font-semibold text-[#43423E] focus:outline-hidden focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors cursor-pointer appearance-none truncate"
+                >
+                  <option value="All">All Brands ({categoryTotal})</option>
+                  {brands
+                    .filter((b) => b !== 'All')
+                    .map((b) => (
+                      <option key={b} value={b}>
+                        {b} ({brandCounts.get(b) || 0})
+                      </option>
+                    ))}
+                </select>
+                <SlidersHorizontal className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#6B6862] pointer-events-none" />
+              </div>
+            )}
+
+            {/* Sort Dropdown */}
+            <div className="relative min-w-[150px]">
+              <label htmlFor="sort-select" className="sr-only">
+                Sort products
+              </label>
+              <select
+                id="sort-select"
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as SortOption)}
+                className="w-full min-h-[40px] bg-white border border-[#EFE7E2] hover:border-[#DFD2CA] rounded-xl px-3 pr-8 text-xs font-semibold text-[#43423E] focus:outline-hidden focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors cursor-pointer appearance-none truncate"
+              >
+                <option value="featured">Featured / Default</option>
+                <option value="price-low">Price: Low to High</option>
+                <option value="price-high">Price: High to Low</option>
+                <option value="stock-first">In Stock First</option>
+              </select>
+              <ArrowUpDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#6B6862] pointer-events-none" />
+            </div>
+          </div>
+        </div>
+
+        {/* Horizontal Scrollable Category Filter Chips OR Compact Select if categories > 7 */}
+        <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+          {categories.length > 7 ? (
+            <div className="relative w-full sm:max-w-xs">
+              <label htmlFor="category-select" className="sr-only">
+                Filter by Category
+              </label>
+              <select
+                id="category-select"
+                value={selectedCategory}
+                onChange={(e) => setSelectedCategory(e.target.value)}
+                className="w-full min-h-[42px] bg-white border border-[#EFE7E2] hover:border-[#DFD2CA] rounded-xl px-3.5 pr-9 text-sm font-semibold text-[#43423E] focus:outline-hidden focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors cursor-pointer appearance-none"
+              >
+                {categories.map((cat) => {
+                  const count = cat === 'All' ? indexedProducts.length : categoryCounts.get(cat) || 0;
+                  return (
+                    <option key={cat} value={cat}>
+                      Category: {cat} ({count})
+                    </option>
+                  );
+                })}
+              </select>
+              <Tag className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#F46353] pointer-events-none" />
+            </div>
+          ) : (
+            <div
+              className="flex gap-2 overflow-x-auto pb-1 no-scrollbar -mx-4 px-4 sm:mx-0 sm:px-0 flex-nowrap"
+              role="tablist"
+              aria-label="Product categories"
             >
-              Reset filters
-            </button>
+              {categories.map((cat) => {
+                const isActive = selectedCategory.toLowerCase() === cat.toLowerCase();
+                const count = cat === 'All' ? indexedProducts.length : categoryCounts.get(cat) || 0;
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => {
+                      setSelectedCategory(cat);
+                    }}
+                    className={`min-h-[40px] inline-flex items-center gap-1.5 text-sm px-4 py-2 rounded-full font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-1 ${
+                      isActive
+                        ? 'bg-[#43423E] text-white border border-[#43423E]'
+                        : 'bg-white text-[#43423E] border border-[#EFE7E2] hover:bg-[#FFF7F4] hover:border-[#F46353]/50'
+                    }`}
+                  >
+                    <span>{cat}</span>
+                    <span
+                      className={`text-[11px] font-medium tabular-nums ${
+                        isActive ? 'text-[#FCECE5]' : 'text-[#6B6862]'
+                      }`}
+                    >
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           )}
         </div>
 
-        {/* Horizontal Scrollable Category Filter Chips (>= 40px touch target) */}
-        <div
-          className="flex gap-2 overflow-x-auto pb-1 no-scrollbar -mx-4 px-4 sm:mx-0 sm:px-0"
-          role="tablist"
-          aria-label="Product categories"
-        >
-          {categories.map((cat) => {
-            const isActive = selectedCategory === cat;
-            const count = cat === 'All' ? indexedProducts.length : categoryCounts.get(cat) || 0;
-            return (
-              <button
-                key={cat}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => {
-                  setSelectedCategory(cat);
-                  setVisibleCount(PAGE_SIZE);
-                  if (cat !== 'All' && selectedBrand !== 'All') {
-                    const exists = indexedProducts.some(
-                      (e) => e.product.category === cat && e.product.brand === selectedBrand
-                    );
-                    if (!exists) setSelectedBrand('All');
-                  }
-                }}
-                className={`min-h-[40px] inline-flex items-center gap-1.5 text-sm px-4 py-2 rounded-full font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-1 ${
-                  isActive
-                    ? 'bg-[#43423E] text-white border border-[#43423E]'
-                    : 'bg-white text-[#43423E] border border-[#EFE7E2] hover:bg-[#FFF7F4] hover:border-[#F46353]/50'
-                }`}
-              >
-                <span>{cat}</span>
-                <span
-                  className={`text-[11px] font-medium tabular-nums ${
-                    isActive ? 'text-[#FCECE5]' : 'text-[#6B6862]'
-                  }`}
-                >
-                  {count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Category-Synced Brand Filter Strip (>= 36px touch target) */}
-        {brands.length > 2 && (
-          <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar -mx-4 px-4 sm:mx-0 sm:px-0">
-            <span className="text-xs text-[#6B6862] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0">
-              <SlidersHorizontal className="w-3.5 h-3.5 text-[#F46353]" /> Brand:
-            </span>
-            {brands.map((b) => {
-              const isActive = selectedBrand === b;
-              const count = b === 'All' ? categoryTotal : brandCounts.get(b) || 0;
-              return (
+        {/* Active Filter Removable Pills Bar */}
+        {hasActiveFilters && (
+          <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+            <span className="text-[#6B6862] font-medium">Active filters:</span>
+            {selectedCategory !== 'All' && (
+              <span className="inline-flex items-center gap-1.5 bg-[#FFF7F4] border border-[#F46353]/30 text-[#43423E] font-semibold px-2.5 py-1 rounded-lg">
+                Category: {selectedCategory}
                 <button
-                  key={b}
+                  type="button"
+                  onClick={() => setSelectedCategory('All')}
+                  aria-label="Remove category filter"
+                  className="text-[#6B6862] hover:text-[#C93B2C] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            )}
+            {selectedBrand !== 'All' && (
+              <span className="inline-flex items-center gap-1.5 bg-[#FFF7F4] border border-[#F46353]/30 text-[#43423E] font-semibold px-2.5 py-1 rounded-lg">
+                Brand: {selectedBrand}
+                <button
+                  type="button"
+                  onClick={() => setSelectedBrand('All')}
+                  aria-label="Remove brand filter"
+                  className="text-[#6B6862] hover:text-[#C93B2C] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </span>
+            )}
+            {trimmedDisplayQuery && (
+              <span className="inline-flex items-center gap-1.5 bg-[#FFF7F4] border border-[#F46353]/30 text-[#43423E] font-semibold px-2.5 py-1 rounded-lg">
+                Search: “{trimmedDisplayQuery}”
+                <button
                   type="button"
                   onClick={() => {
-                    setSelectedBrand(b);
-                    setVisibleCount(PAGE_SIZE);
+                    if (onClearSearch) onClearSearch();
                   }}
-                  className={`min-h-[36px] inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-full font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] ${
-                    isActive
-                      ? 'bg-[#FCECE5] text-[#C93B2C] border border-[#C93B2C]/40 font-semibold'
-                      : 'bg-white text-[#6B6862] border border-[#EFE7E2] hover:text-[#43423E] hover:border-[#DFD2CA]'
-                  }`}
+                  aria-label="Remove search filter"
+                  className="text-[#6B6862] hover:text-[#C93B2C] cursor-pointer"
                 >
-                  <span>{b}</span>
-                  <span
-                    className={`text-[11px] tabular-nums ${
-                      isActive ? 'text-[#C93B2C]/80' : 'text-[#6B6862]/80'
-                    }`}
-                  >
-                    {count}
-                  </span>
+                  <X className="w-3.5 h-3.5" />
                 </button>
-              );
-            })}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={handleResetFilters}
+              className="font-semibold text-[#C93B2C] hover:text-[#B03022] underline cursor-pointer ml-1"
+            >
+              Reset all
+            </button>
           </div>
         )}
       </div>
@@ -395,7 +468,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
           </div>
           <h3 className="font-display text-lg font-bold text-[#43423E]">No matching products</h3>
           <p className="text-[#6B6862] text-sm leading-relaxed">
-            Try clearing your search or choosing another category to browse available items.
+            Try clearing your search or choosing another category or brand to browse available items.
           </p>
           <button
             type="button"

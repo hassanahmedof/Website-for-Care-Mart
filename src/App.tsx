@@ -630,6 +630,7 @@ export default function App() {
 
       <Header
         meta={meta}
+        catalog={catalog}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         cartCount={totalCartCount}
