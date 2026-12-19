@@ -272,7 +272,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
       )}
 
       {/* Filter Toolbar & Category Bar with catalog-results anchor and scroll-mt-28 */}
-      <div id="catalog-results" className="scroll-mt-28 space-y-3.5">
+      <div id="catalog-results" className="scroll-mt-36 md:scroll-mt-24 space-y-3.5">
         {hasActiveFilters && (
           <div className="bg-[#FFF7F4] border border-[#EFE7E2] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
             <div className="flex items-center gap-2 min-w-0">

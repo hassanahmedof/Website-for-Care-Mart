@@ -172,27 +172,34 @@ export const Header: React.FC<HeaderProps> = ({
     return combined.slice(0, 6);
   }, [catalog, deferredQuery]);
 
+  const scrollToResults = () => {
+    (document.activeElement as HTMLElement | null)?.blur();
+    requestAnimationFrame(() => {
+      const resultsEl = document.getElementById('catalog-results');
+      if (resultsEl) {
+        resultsEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  };
+
   // Handle clicking a suggestion
   const handleSelectSuggestion = (item: SearchSuggestionItem) => {
     onSearchChange(item.title);
     setIsFocused(false);
     setHighlightedIndex(-1);
-    const mainEl = document.querySelector('main');
-    if (mainEl) {
-      mainEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
+    scrollToResults();
   };
 
-  // Close dropdown on outside click
+  // Close dropdown on outside pointerdown
   useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
+    const handlePointerDownOutside = (e: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setIsFocused(false);
       }
     };
-    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('pointerdown', handlePointerDownOutside);
     return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('pointerdown', handlePointerDownOutside);
     };
   }, []);
 
@@ -200,8 +207,7 @@ export const Header: React.FC<HeaderProps> = ({
     if (!isFocused || suggestions.length === 0) {
       if (e.key === 'Enter') {
         setIsFocused(false);
-        const resultsEl = document.getElementById('catalog-results');
-        if (resultsEl) resultsEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        scrollToResults();
       }
       return;
     }
@@ -218,8 +224,7 @@ export const Header: React.FC<HeaderProps> = ({
         handleSelectSuggestion(suggestions[highlightedIndex]);
       } else {
         setIsFocused(false);
-        const resultsEl = document.getElementById('catalog-results');
-        if (resultsEl) resultsEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        scrollToResults();
       }
     } else if (e.key === 'Escape') {
       setIsFocused(false);
@@ -460,7 +465,9 @@ export const Header: React.FC<HeaderProps> = ({
             aria-hidden="true"
           />
           <input
-            type="search"
+            type="text"
+            inputMode="search"
+            enterKeyHint="search"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             onFocus={() => setIsFocused(true)}

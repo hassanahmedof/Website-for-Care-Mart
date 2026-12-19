@@ -28,6 +28,7 @@
   html {
     background-color: var(--hz-canvas);
     color: var(--hz-charcoal);
+    scroll-behavior: smooth;
   }
 
   body {
