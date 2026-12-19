@@ -240,7 +240,7 @@ export const Header: React.FC<HeaderProps> = ({
       <div
         id="search-suggestions-listbox"
         role="listbox"
-        className="absolute left-0 right-0 top-full mt-2 bg-white border border-[#EFE7E2] rounded-2xl shadow-xl overflow-hidden z-50 animate-in fade-in-50 duration-150"
+        className="absolute left-0 right-0 top-full mt-2 bg-white border border-[#EFE7E2] rounded-2xl shadow-xl overflow-hidden max-h-80 overflow-y-auto z-50 animate-in fade-in-50 duration-150"
       >
         {showPopularCategories && (
           <div className="p-3 bg-[#FFF7F4] border-b border-[#EFE7E2] space-y-2">
@@ -252,8 +252,7 @@ export const Header: React.FC<HeaderProps> = ({
                 <button
                   key={cat}
                   type="button"
-                  onPointerDown={(e) => {
-                    e.preventDefault();
+                  onClick={() => {
                     handleSelectSuggestion({
                       id: `pop-${cat}`,
                       type: 'category',
@@ -284,10 +283,7 @@ export const Header: React.FC<HeaderProps> = ({
                   key={item.id}
                   role="option"
                   aria-selected={isSelected}
-                  onPointerDown={(e) => {
-                    e.preventDefault();
-                    handleSelectSuggestion(item);
-                  }}
+                  onClick={() => handleSelectSuggestion(item)}
                   onMouseEnter={() => setHighlightedIndex(idx)}
                   className={`min-h-[44px] px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
                     isSelected ? 'bg-[#FFF7F4] text-[#C93B2C]' : 'hover:bg-[#FFF7F4] text-[#43423E]'
@@ -482,7 +478,7 @@ export const Header: React.FC<HeaderProps> = ({
             placeholder="Search baby care, diapers, wipes..."
             aria-label="Search products"
             aria-expanded={isFocused}
-            aria-controls="mobile-search-listbox"
+            aria-controls="search-suggestions-listbox"
             className="w-full min-h-[42px] bg-[#FFF7F4] border border-[#EFE7E2] rounded-xl pl-10 pr-10 py-2 text-sm text-[#43423E] placeholder:text-[#6B6862] focus:outline-hidden focus:bg-white focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors"
           />
           {searchQuery && (
