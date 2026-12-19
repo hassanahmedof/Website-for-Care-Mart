@@ -1,6 +1,7 @@
 import React from 'react';
 import { X, ShoppingBag, Trash2, ArrowRight, ShieldCheck, Truck } from 'lucide-react';
 import type { CartItem, StorefrontMeta } from '../types/storefront';
+import { computeStorefrontDeliverySummary } from './CheckoutModal';
 
 interface CartDrawerProps {
   isOpen: boolean;
@@ -24,11 +25,8 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   if (!isOpen) return null;
 
   const subtotal = items.reduce((sum, i) => sum + i.quantity * i.unitPrice, 0);
-  const deliveryFeeSetting = Number(meta?.deliveryFee) || 150;
-  const freeThreshold = Number(meta?.freeDeliveryThreshold) || 3000;
-  const isFreeDelivery = subtotal >= freeThreshold;
-  const deliveryFee = isFreeDelivery ? 0 : deliveryFeeSetting;
-  const grandTotal = subtotal + deliveryFee;
+  const { freeThreshold, isFreeDelivery, deliveryFee, grandTotal } =
+    computeStorefrontDeliverySummary(subtotal, meta);
 
   return (
     <div className="fixed inset-0 z-50 overflow-hidden">
@@ -157,7 +155,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                     )}
                   </span>
                 </div>
-                {!isFreeDelivery && freeThreshold > 0 && (
+                {!isFreeDelivery && freeThreshold !== undefined && (
                   <p className="text-[11px] text-emerald-700 bg-emerald-50 p-2 rounded-xl">
                     Add Rs. {(freeThreshold - subtotal).toLocaleString()} more for <strong className="font-bold">FREE Delivery</strong>!
                   </p>
