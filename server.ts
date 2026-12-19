@@ -220,6 +220,13 @@ type FirestoreRestValue =
   | { doubleValue: number }
   | { booleanValue: boolean };
 
+export function roundMoneyUp(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.ceil(value - 1e-9));
+}
+
 function toFirestoreString(val: string): FirestoreRestValue {
   return { stringValue: val };
 }
@@ -612,6 +619,38 @@ async function commitOrderViaFirestoreRest(params: {
   }
 }
 
+function readFirestoreFieldNumber(field: any): number {
+  if (!field || typeof field !== 'object') return NaN;
+  if (field.integerValue !== undefined) return Number(field.integerValue);
+  if (field.doubleValue !== undefined) return Number(field.doubleValue);
+  return NaN;
+}
+
+/**
+ * Performs one targeted read of an existing order document when a commit
+ * hits ALREADY_EXISTS (e.g. retry after server restart or lost response).
+ */
+async function fetchExistingWebsiteOrder(
+  shopId: string,
+  orderId: string
+): Promise<Record<string, any> | null> {
+  const keyQuery = API_KEY ? `?key=${encodeURIComponent(API_KEY)}` : '';
+  const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/shops/${shopId}/websiteOrders/${encodeURIComponent(orderId)}${keyQuery}`;
+  const response = await fetch(url);
+  if (response.status === 404) {
+    return null;
+  }
+  if (!response.ok) {
+    const errText = await response.text();
+    if (isQuotaExceededResponse(response.status, errText)) {
+      throw new FirestoreQuotaExceededError('Daily Firestore read quota exceeded.');
+    }
+    return null;
+  }
+  const docJson = (await response.json()) as { fields?: Record<string, any> };
+  return docJson.fields || null;
+}
+
 export function createCheckoutApp() {
   const app = express();
 
@@ -782,7 +821,7 @@ export function createCheckoutApp() {
           let conversionFactor = 1;
 
           if (cartItem.unitName === prod.unit) {
-            unitPrice = Math.max(0, Math.round(prod.salePrice));
+            unitPrice = roundMoneyUp(prod.salePrice);
             conversionFactor = 1;
           } else {
             const pkg = prod.packagingUnits.find(
@@ -791,7 +830,7 @@ export function createCheckoutApp() {
             if (!pkg) {
               throw new Error(`UNIT_UNAVAILABLE:${cartItem.unitName}:${prod.name}`);
             }
-            unitPrice = Math.max(0, Math.round(pkg.salePrice));
+            unitPrice = roundMoneyUp(pkg.salePrice);
             conversionFactor = pkg.conversionQty;
           }
 
@@ -802,7 +841,7 @@ export function createCheckoutApp() {
           }
           requestedBaseByProduct.set(prod.id, cumulativeBase);
 
-          const lineTotal = Math.round(cartItem.quantity * unitPrice);
+          const lineTotal = roundMoneyUp(cartItem.quantity * unitPrice);
           subtotal += lineTotal;
           // Calculate totalQuantity using baseQtyNeeded for Shop Management inventory compatibility
           totalQuantity += baseQtyNeeded;
@@ -852,20 +891,63 @@ export function createCheckoutApp() {
         const rand = Math.floor(1000 + Math.random() * 9000);
         const orderNumber = `WEB-${yy}${mm}${dd}-${rand}`;
 
-        await commitOrderViaFirestoreRest({
-          shopId: CONFIGURED_SHOP_ID,
-          orderId,
-          orderNumber,
-          customerName: name,
-          customerPhone: phone,
-          customerAddress: address,
-          customerNotes: notes,
-          totalQuantity,
-          subtotal,
-          deliveryFee,
-          totalAmount,
-          validatedLines,
-        });
+        try {
+          await commitOrderViaFirestoreRest({
+            shopId: CONFIGURED_SHOP_ID,
+            orderId,
+            orderNumber,
+            customerName: name,
+            customerPhone: phone,
+            customerAddress: address,
+            customerNotes: notes,
+            totalQuantity,
+            subtotal,
+            deliveryFee,
+            totalAmount,
+            validatedLines,
+          });
+        } catch (commitErr) {
+          if (commitErr instanceof OrderAlreadyExistsError) {
+            const existingFields = await fetchExistingWebsiteOrder(CONFIGURED_SHOP_ID, orderId);
+            if (existingFields) {
+              const storedOrderNumber = String(existingFields.orderNumber?.stringValue || '').trim();
+              const storedItemCount = readFirestoreFieldNumber(existingFields.itemCount);
+              const storedTotalQuantity = readFirestoreFieldNumber(existingFields.totalQuantity);
+              const storedSubtotal = readFirestoreFieldNumber(existingFields.subtotal);
+              const storedDeliveryFee = readFirestoreFieldNumber(existingFields.deliveryFee);
+              const storedTotalAmount = readFirestoreFieldNumber(existingFields.totalAmount);
+
+              const payloadMatches =
+                storedOrderNumber.length > 0 &&
+                existingFields.ownerUid?.stringValue === CONFIGURED_SHOP_ID &&
+                existingFields.shopId?.stringValue === CONFIGURED_SHOP_ID &&
+                existingFields.customerName?.stringValue === name &&
+                existingFields.customerPhone?.stringValue === phone &&
+                existingFields.customerAddress?.stringValue === address &&
+                String(existingFields.customerNotes?.stringValue || '') === notes &&
+                storedItemCount === validatedLines.length &&
+                storedTotalQuantity === totalQuantity &&
+                storedSubtotal === subtotal &&
+                storedDeliveryFee === deliveryFee &&
+                storedTotalAmount === totalAmount;
+
+              if (payloadMatches) {
+                const existingResponse: CheckoutSuccessResponse = {
+                  success: true,
+                  orderId,
+                  orderNumber: storedOrderNumber,
+                  itemCount: storedItemCount,
+                  subtotal: storedSubtotal,
+                  deliveryFee: storedDeliveryFee,
+                  totalAmount: storedTotalAmount,
+                };
+                setCachedIdempotencyResponse(cacheKey, existingResponse);
+                return { status: 200, body: existingResponse };
+              }
+            }
+          }
+          throw commitErr;
+        }
 
         const successResponse: CheckoutSuccessResponse = {
           success: true,

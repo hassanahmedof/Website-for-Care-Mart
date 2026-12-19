@@ -5,6 +5,7 @@ import {
   resetRateLimitsForTesting,
   resetIdempotencyCacheForTesting,
   resetCatalogCacheForTesting,
+  roundMoneyUp,
 } from '../../server';
 
 const SHOP_ID = 'XHLzbHR864a7pEIyGk7sNfcUZYx2';
@@ -365,12 +366,13 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
     expect(data.error).toMatch(/Insufficient stock/);
   });
 
-  it('enforces idempotency via in-memory cache and deterministic orderId on restart without writing checkoutIdempotency', async () => {
+  it('enforces idempotency via in-memory cache, recovers matching order on ALREADY_EXISTS after restart, and rejects payload mismatch with 409', async () => {
     const started = await startTestServer();
     server = started.server;
 
-    const committedOrderIds = new Set<string>();
+    const committedOrders = new Map<string, Record<string, any>>();
     let fetchCount = 0;
+    let existingOrderReadCount = 0;
 
     vi.stubGlobal(
       'fetch',
@@ -386,15 +388,27 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
         if (urlStr.includes('/storefront/meta')) {
           return createMetaDocResponse(200, 5000);
         }
+        if (urlStr.includes('/websiteOrders/')) {
+          existingOrderReadCount++;
+          const docId = urlStr.split('/websiteOrders/')[1]?.split('?')[0] || '';
+          const matchKey = Array.from(committedOrders.keys()).find((k) => k.endsWith(`/websiteOrders/${docId}`));
+          if (!matchKey) {
+            return new Response('Not Found', { status: 404 });
+          }
+          return new Response(
+            JSON.stringify({ fields: committedOrders.get(matchKey) }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
         if (urlStr.includes(':commit')) {
           const parsed = JSON.parse(String(init?.body || '{}'));
           // Never write to checkoutIdempotency collection
           expect(JSON.stringify(parsed)).not.toContain('checkoutIdempotency');
           const orderDocName = String(parsed.writes[0].update.name);
-          if (committedOrderIds.has(orderDocName)) {
+          if (committedOrders.has(orderDocName)) {
             return new Response(JSON.stringify({ error: { status: 'ALREADY_EXISTS' } }), { status: 409 });
           }
-          committedOrderIds.add(orderDocName);
+          committedOrders.set(orderDocName, parsed.writes[0].update.fields);
           return new Response(JSON.stringify({ writeResults: [] }), { status: 200 });
         }
         return new Response('Not Found', { status: 404 });
@@ -408,6 +422,7 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
       items: [{ productId: 'item1', unitName: 'Pack', quantity: 2 }],
     };
 
+    // Normal checkout: 0 extra Firestore reads/writes (1 product + 1 meta + 1 commit)
     const res1 = await fetch(`${started.serverUrl}/api/checkout`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -415,7 +430,8 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
     });
     expect(res1.status).toBe(200);
     const body1 = await res1.json();
-    expect(fetchCount).toBe(3); // 1 product + 1 meta + 1 commit
+    expect(fetchCount).toBe(3);
+    expect(existingOrderReadCount).toBe(0);
 
     // Repeat request hits in-memory idempotency cache with zero extra Firestore calls
     const res2 = await fetch(`${started.serverUrl}/api/checkout`, {
@@ -426,16 +442,114 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
     expect(res2.status).toBe(200);
     expect(await res2.json()).toEqual(body1);
     expect(fetchCount).toBe(3);
+    expect(existingOrderReadCount).toBe(0);
 
-    // Simulate server restart clearing cache: deterministic orderId still prevents duplicate creation (409)
+    // Simulate server restart clearing cache: same payload recovers original order (200) without duplicate
     resetIdempotencyCacheForTesting();
     const res3 = await fetch(`${started.serverUrl}/api/checkout`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    expect(res3.status).toBe(409);
-    expect(committedOrderIds.size).toBe(1);
+    expect(res3.status).toBe(200);
+    expect(await res3.json()).toEqual(body1);
+    expect(existingOrderReadCount).toBe(1);
+    expect(committedOrders.size).toBe(1);
+
+    // Same idempotencyKey with a different payload must return 409 Conflict
+    resetIdempotencyCacheForTesting();
+    const res4 = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...payload,
+        customer: { ...payload.customer, name: 'Different Customer' },
+      }),
+    });
+    expect(res4.status).toBe(409);
+    expect(committedOrders.size).toBe(1);
+  });
+
+  it('rounds decimal prices UP to whole PKR (101.01 -> 102) while leaving integer prices unchanged', async () => {
+    expect(roundMoneyUp(101.01)).toBe(102);
+    expect(roundMoneyUp(100)).toBe(100);
+    expect(roundMoneyUp(0)).toBe(0);
+    expect(roundMoneyUp(-10)).toBe(0);
+    expect(roundMoneyUp(Number.NaN)).toBe(0);
+
+    const started = await startTestServer();
+    server = started.server;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = String(input);
+        if (urlStr.startsWith(started.serverUrl)) {
+          return originalFetch(input, init);
+        }
+        if (urlStr.includes('/storefrontCatalog/dec_item')) {
+          return new Response(
+            JSON.stringify({
+              name: `projects/proj/databases/db/documents/shops/${SHOP_ID}/storefrontCatalog/dec_item`,
+              fields: {
+                ownerUid: { stringValue: SHOP_ID },
+                productId: { stringValue: 'dec_item' },
+                name: { stringValue: 'Decimal Item' },
+                salePrice: { doubleValue: 101.01 },
+                currentStock: { integerValue: '10' },
+                unit: { stringValue: 'Pack' },
+                baseUnit: { stringValue: 'Pack' },
+                isActive: { booleanValue: true },
+                packagingUnits: {
+                  arrayValue: {
+                    values: [
+                      {
+                        mapValue: {
+                          fields: {
+                            unitName: { stringValue: 'Box' },
+                            conversionQty: { integerValue: '2' },
+                            allowSale: { booleanValue: true },
+                            salePrice: { integerValue: '250' },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (urlStr.includes('/storefront/meta')) {
+          return createMetaDocResponse(0, 0);
+        }
+        if (urlStr.includes(':commit')) {
+          return new Response(JSON.stringify({ writeResults: [] }), { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      })
+    );
+
+    const res = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        shopId: SHOP_ID,
+        idempotencyKey: `rounding_up_${Date.now()}`,
+        customer: { name: 'Ahmed Ali', phone: '03001234567', address: 'House 1, Street 2, Karachi' },
+        items: [
+          { productId: 'dec_item', unitName: 'Pack', quantity: 2 }, // 101.01 -> 102 * 2 = 204
+          { productId: 'dec_item', unitName: 'Box', quantity: 1 }, // integer 250 stays 250
+        ],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.subtotal).toBe(454);
+    expect(body.deliveryFee).toBe(0);
+    expect(body.totalAmount).toBe(454);
   });
 
   it('returns HTTP 503 when storefront metadata fails instead of falling back to deliveryFee: 0', async () => {
