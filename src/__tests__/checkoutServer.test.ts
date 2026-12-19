@@ -370,7 +370,8 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
     const started = await startTestServer();
     server = started.server;
 
-    const committedOrders = new Map<string, Record<string, any>>();
+    const committedDocs = new Map<string, Record<string, any>>();
+    const committedOrderHeaders = new Set<string>();
     let fetchCount = 0;
     let existingOrderReadCount = 0;
 
@@ -390,13 +391,15 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
         }
         if (urlStr.includes('/websiteOrders/')) {
           existingOrderReadCount++;
-          const docId = urlStr.split('/websiteOrders/')[1]?.split('?')[0] || '';
-          const matchKey = Array.from(committedOrders.keys()).find((k) => k.endsWith(`/websiteOrders/${docId}`));
+          const docPath = urlStr.split('/websiteOrders/')[1]?.split('?')[0] || '';
+          const matchKey = Array.from(committedDocs.keys()).find((k) =>
+            k.endsWith(`/websiteOrders/${docPath}`)
+          );
           if (!matchKey) {
             return new Response('Not Found', { status: 404 });
           }
           return new Response(
-            JSON.stringify({ fields: committedOrders.get(matchKey) }),
+            JSON.stringify({ fields: committedDocs.get(matchKey) }),
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
@@ -405,10 +408,13 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
           // Never write to checkoutIdempotency collection
           expect(JSON.stringify(parsed)).not.toContain('checkoutIdempotency');
           const orderDocName = String(parsed.writes[0].update.name);
-          if (committedOrders.has(orderDocName)) {
+          if (committedDocs.has(orderDocName)) {
             return new Response(JSON.stringify({ error: { status: 'ALREADY_EXISTS' } }), { status: 409 });
           }
-          committedOrders.set(orderDocName, parsed.writes[0].update.fields);
+          committedOrderHeaders.add(orderDocName);
+          for (const write of parsed.writes) {
+            committedDocs.set(String(write.update.name), write.update.fields);
+          }
           return new Response(JSON.stringify({ writeResults: [] }), { status: 200 });
         }
         return new Response('Not Found', { status: 404 });
@@ -444,7 +450,8 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
     expect(fetchCount).toBe(3);
     expect(existingOrderReadCount).toBe(0);
 
-    // Simulate server restart clearing cache: same payload recovers original order (200) without duplicate
+    // Simulate server restart clearing cache: same payload recovers original order (200)
+    // after verifying both header (1) and item document (1) = 2 targeted reads
     resetIdempotencyCacheForTesting();
     const res3 = await fetch(`${started.serverUrl}/api/checkout`, {
       method: 'POST',
@@ -453,8 +460,8 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
     });
     expect(res3.status).toBe(200);
     expect(await res3.json()).toEqual(body1);
-    expect(existingOrderReadCount).toBe(1);
-    expect(committedOrders.size).toBe(1);
+    expect(existingOrderReadCount).toBe(2);
+    expect(committedOrderHeaders.size).toBe(1);
 
     // Same idempotencyKey with a different payload must return 409 Conflict
     resetIdempotencyCacheForTesting();
@@ -467,7 +474,348 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
       }),
     });
     expect(res4.status).toBe(409);
-    expect(committedOrders.size).toBe(1);
+    expect(committedOrderHeaders.size).toBe(1);
+  });
+
+  it('rejects idempotencyKey reuse in warm cache for changed customer, quantity, unit, or cart while preserving original order', async () => {
+    const started = await startTestServer();
+    server = started.server;
+
+    let fetchCount = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = String(input);
+        if (urlStr.startsWith(started.serverUrl)) {
+          return originalFetch(input, init);
+        }
+        fetchCount++;
+        if (urlStr.includes('/storefrontCatalog/item_a')) {
+          return createCatalogDocResponse('item_a', {
+            salePrice: 500,
+            currentStock: 50,
+            unit: 'Pack',
+            packagingUnits: [
+              { unitName: 'Box', conversionQty: 2, allowSale: true, salePrice: 950 },
+            ],
+          });
+        }
+        if (urlStr.includes('/storefrontCatalog/item_b')) {
+          return createCatalogDocResponse('item_b', {
+            salePrice: 500,
+            currentStock: 50,
+            unit: 'Pack',
+          });
+        }
+        if (urlStr.includes('/storefront/meta')) {
+          return createMetaDocResponse(200, 5000);
+        }
+        if (urlStr.includes(':commit')) {
+          return new Response(JSON.stringify({ writeResults: [] }), { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      })
+    );
+
+    const basePayload = {
+      shopId: SHOP_ID,
+      idempotencyKey: `idem_cache_guard_${Date.now()}`,
+      customer: { name: 'Hina Malik', phone: '03001234567', address: 'Block 2, Clifton, Karachi', notes: '' },
+      items: [{ productId: 'item_a', unitName: 'Pack', quantity: 2 }],
+    };
+
+    const initialRes = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(basePayload),
+    });
+    expect(initialRes.status).toBe(200);
+    const initialBody = await initialRes.json();
+    const fetchCountAfterCommit = fetchCount;
+
+    const mismatchedVariants = [
+      // Changed customer
+      {
+        ...basePayload,
+        customer: { ...basePayload.customer, address: 'Block 9, Clifton, Karachi' },
+      },
+      // Changed quantity
+      {
+        ...basePayload,
+        items: [{ productId: 'item_a', unitName: 'Pack', quantity: 3 }],
+      },
+      // Changed unit
+      {
+        ...basePayload,
+        items: [{ productId: 'item_a', unitName: 'Box', quantity: 2 }],
+      },
+      // Changed product at identical price/quantity (price-sensitive / cart mismatch)
+      {
+        ...basePayload,
+        items: [{ productId: 'item_b', unitName: 'Pack', quantity: 2 }],
+      },
+    ];
+
+    for (const variant of mismatchedVariants) {
+      resetRateLimitsForTesting();
+      const conflictRes = await fetch(`${started.serverUrl}/api/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(variant),
+      });
+      expect(conflictRes.status).toBe(409);
+      const conflictJson = await conflictRes.json();
+      expect(conflictJson.error).toMatch(/different checkout payload/i);
+      expect(fetchCount).toBe(fetchCountAfterCommit);
+    }
+
+    // Legitimate retry of exact original payload still returns cached 200 with zero extra Firestore calls
+    resetRateLimitsForTesting();
+    const retryRes = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(basePayload),
+    });
+    expect(retryRes.status).toBe(200);
+    expect(await retryRes.json()).toEqual(initialBody);
+    expect(fetchCount).toBe(fetchCountAfterCommit);
+  });
+
+  it('coalesces concurrent matching requests to one commit and rejects concurrent mismatched payloads with 409', async () => {
+    const started = await startTestServer();
+    server = started.server;
+
+    let commitCalls = 0;
+    let releaseCommitGate!: () => void;
+    const commitGate = new Promise<void>((resolve) => {
+      releaseCommitGate = resolve;
+    });
+    let notifyCommitReached!: () => void;
+    const commitReached = new Promise<void>((resolve) => {
+      notifyCommitReached = resolve;
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = String(input);
+        if (urlStr.startsWith(started.serverUrl)) {
+          return originalFetch(input, init);
+        }
+        if (urlStr.includes('/storefrontCatalog/item1')) {
+          return createCatalogDocResponse('item1', { salePrice: 400, currentStock: 20, unit: 'Pack' });
+        }
+        if (urlStr.includes('/storefront/meta')) {
+          return createMetaDocResponse(150, 5000);
+        }
+        if (urlStr.includes(':commit')) {
+          commitCalls++;
+          notifyCommitReached();
+          await commitGate;
+          return new Response(JSON.stringify({ writeResults: [] }), { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      })
+    );
+
+    const payload = {
+      shopId: SHOP_ID,
+      idempotencyKey: `idem_inflight_${Date.now()}`,
+      customer: { name: 'Bilal Khan', phone: '03211112233', address: 'Phase 6, DHA, Lahore' },
+      items: [{ productId: 'item1', unitName: 'Pack', quantity: 2 }],
+    };
+
+    const req1Promise = fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    // Wait until req1 is in-flight at :commit
+    await commitReached;
+
+    // Concurrent matching request coalesces onto in-flight execution
+    const req2Promise = fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    // Concurrent mismatched request must immediately return 409 without disturbing req1/req2
+    const mismatchRes = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...payload,
+        items: [{ productId: 'item1', unitName: 'Pack', quantity: 5 }],
+      }),
+    });
+    expect(mismatchRes.status).toBe(409);
+
+    releaseCommitGate();
+    const [res1, res2] = await Promise.all([req1Promise, req2Promise]);
+    expect(res1.status).toBe(200);
+    expect(res2.status).toBe(200);
+    const body1 = await res1.json();
+    const body2 = await res2.json();
+    expect(body2).toEqual(body1);
+    expect(commitCalls).toBe(1);
+  });
+
+  it('verifies every saved item document on ALREADY_EXISTS recovery and rejects missing or mismatched item records', async () => {
+    const started = await startTestServer();
+    server = started.server;
+
+    const committedDocs = new Map<string, Record<string, any>>();
+    let item1PriceOverride = 300;
+    let item2PriceOverride = 200;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = String(input);
+        if (urlStr.startsWith(started.serverUrl)) {
+          return originalFetch(input, init);
+        }
+        if (urlStr.includes('/storefrontCatalog/item_1')) {
+          return createCatalogDocResponse('item_1', {
+            salePrice: item1PriceOverride,
+            currentStock: 30,
+            unit: 'Pack',
+            packagingUnits: [
+              { unitName: 'Box', conversionQty: 2, allowSale: true, salePrice: 550 },
+            ],
+          });
+        }
+        if (urlStr.includes('/storefrontCatalog/item_2')) {
+          return createCatalogDocResponse('item_2', {
+            salePrice: item2PriceOverride,
+            currentStock: 30,
+            unit: 'Piece',
+          });
+        }
+        if (urlStr.includes('/storefrontCatalog/item_swap_same_price')) {
+          return createCatalogDocResponse('item_swap_same_price', {
+            salePrice: 300,
+            currentStock: 30,
+            unit: 'Pack',
+          });
+        }
+        if (urlStr.includes('/storefront/meta')) {
+          return createMetaDocResponse(200, 5000);
+        }
+        if (urlStr.includes('/websiteOrders/')) {
+          const docPath = urlStr.split('/websiteOrders/')[1]?.split('?')[0] || '';
+          const matchKey = Array.from(committedDocs.keys()).find((k) =>
+            k.endsWith(`/websiteOrders/${docPath}`)
+          );
+          if (!matchKey) {
+            return new Response('Not Found', { status: 404 });
+          }
+          return new Response(
+            JSON.stringify({ fields: committedDocs.get(matchKey) }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (urlStr.includes(':commit')) {
+          const parsed = JSON.parse(String(init?.body || '{}'));
+          const orderDocName = String(parsed.writes[0].update.name);
+          if (committedDocs.has(orderDocName)) {
+            return new Response(JSON.stringify({ error: { status: 'ALREADY_EXISTS' } }), { status: 409 });
+          }
+          for (const write of parsed.writes) {
+            committedDocs.set(String(write.update.name), write.update.fields);
+          }
+          return new Response(JSON.stringify({ writeResults: [] }), { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      })
+    );
+
+    const payload = {
+      shopId: SHOP_ID,
+      idempotencyKey: `idem_items_recovery_${Date.now()}`,
+      customer: { name: 'Usman Tariq', phone: '03334445566', address: 'F-7/2, Islamabad' },
+      items: [
+        { productId: 'item_1', unitName: 'Pack', quantity: 1 }, // 300
+        { productId: 'item_2', unitName: 'Piece', quantity: 2 }, // 400
+      ],
+    };
+
+    const initialRes = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    expect(initialRes.status).toBe(200);
+    const initialBody = await initialRes.json();
+
+    // 1. After restart, matching 2-item payload verifies both item docs and recovers 200
+    resetIdempotencyCacheForTesting();
+    resetRateLimitsForTesting();
+    const recoveredRes = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    expect(recoveredRes.status).toBe(200);
+    expect(await recoveredRes.json()).toEqual(initialBody);
+
+    // 2. Same header totals/quantities/itemCount, but swapped product at identical price -> 409
+    resetIdempotencyCacheForTesting();
+    resetRateLimitsForTesting();
+    const swappedProductRes = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...payload,
+        items: [
+          { productId: 'item_swap_same_price', unitName: 'Pack', quantity: 1 }, // 300
+          { productId: 'item_2', unitName: 'Piece', quantity: 2 }, // 400
+        ],
+      }),
+    });
+    expect(swappedProductRes.status).toBe(409);
+
+    // 3. Same header totals (700) via altered item prices (+100 / -50*2) -> item-level mismatch -> 409
+    item1PriceOverride = 400;
+    item2PriceOverride = 150;
+    resetIdempotencyCacheForTesting();
+    resetRateLimitsForTesting();
+    const driftedPriceRes = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    expect(driftedPriceRes.status).toBe(409);
+    item1PriceOverride = 300;
+    item2PriceOverride = 200;
+
+    // 4. Incomplete saved order (missing second item document) -> rejected with 409
+    const secondItemKey = Array.from(committedDocs.keys()).find((k) => k.endsWith('_item_1'))!;
+    const savedSecondItem = committedDocs.get(secondItemKey)!;
+    committedDocs.delete(secondItemKey);
+    resetIdempotencyCacheForTesting();
+    resetRateLimitsForTesting();
+    const incompleteRes = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    expect(incompleteRes.status).toBe(409);
+
+    // Restore item doc and verify clean retry recovers 200 again
+    committedDocs.set(secondItemKey, savedSecondItem);
+    resetIdempotencyCacheForTesting();
+    resetRateLimitsForTesting();
+    const finalRecoverRes = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    expect(finalRecoverRes.status).toBe(200);
+    expect(await finalRecoverRes.json()).toEqual(initialBody);
   });
 
   it('rounds decimal prices UP to whole PKR (101.01 -> 102) while leaving integer prices unchanged', async () => {

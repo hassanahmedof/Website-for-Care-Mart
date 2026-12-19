@@ -1,4 +1,5 @@
 import express, { type Request, type Response } from 'express';
+import http from 'http';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
@@ -92,20 +93,33 @@ export interface CheckoutSuccessResponse {
 // Bounded in-memory idempotency cache + in-flight coalescing
 // Combined with deterministic orderId + `currentDocument: { exists: false }` on commit
 const MAX_IDEMPOTENCY_CACHE_SIZE = 2000;
-const idempotencyResponseCache = new Map<string, CheckoutSuccessResponse>();
-const inFlightIdempotencyMap = new Map<
-  string,
-  Promise<{ status: number; body: CheckoutSuccessResponse | { error: string } }>
->();
 
-function setCachedIdempotencyResponse(key: string, response: CheckoutSuccessResponse) {
+interface CachedIdempotencyEntry {
+  requestFingerprint: string;
+  validatedFingerprint: string;
+  response: CheckoutSuccessResponse;
+}
+
+interface InFlightIdempotencyEntry {
+  requestFingerprint: string;
+  promise: Promise<{ status: number; body: CheckoutSuccessResponse | { error: string } }>;
+}
+
+const idempotencyResponseCache = new Map<string, CachedIdempotencyEntry>();
+const inFlightIdempotencyMap = new Map<string, InFlightIdempotencyEntry>();
+
+function computePayloadFingerprint(payload: unknown): string {
+  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+function setCachedIdempotencyResponse(key: string, entry: CachedIdempotencyEntry) {
   if (idempotencyResponseCache.size >= MAX_IDEMPOTENCY_CACHE_SIZE) {
     const oldestKey = idempotencyResponseCache.keys().next().value;
     if (oldestKey !== undefined) {
       idempotencyResponseCache.delete(oldestKey);
     }
   }
-  idempotencyResponseCache.set(key, response);
+  idempotencyResponseCache.set(key, entry);
 }
 
 export function resetIdempotencyCacheForTesting() {
@@ -621,8 +635,12 @@ async function commitOrderViaFirestoreRest(params: {
 
 function readFirestoreFieldNumber(field: any): number {
   if (!field || typeof field !== 'object') return NaN;
-  if (field.integerValue !== undefined) return Number(field.integerValue);
-  if (field.doubleValue !== undefined) return Number(field.doubleValue);
+  if (field.integerValue !== undefined && field.integerValue !== '') {
+    return Number(field.integerValue);
+  }
+  if (field.doubleValue !== undefined && field.doubleValue !== '') {
+    return Number(field.doubleValue);
+  }
   return NaN;
 }
 
@@ -649,6 +667,47 @@ async function fetchExistingWebsiteOrder(
   }
   const docJson = (await response.json()) as { fields?: Record<string, any> };
   return docJson.fields || null;
+}
+
+/**
+ * Performs targeted reads of each expected order item document when recovering
+ * an existing order after ALREADY_EXISTS. Returns null if any item document is missing.
+ */
+async function fetchExistingWebsiteOrderItems(
+  shopId: string,
+  orderId: string,
+  expectedItemCount: number
+): Promise<Array<Record<string, any>> | null> {
+  if (!Number.isInteger(expectedItemCount) || expectedItemCount < 1) {
+    return null;
+  }
+  const keyQuery = API_KEY ? `?key=${encodeURIComponent(API_KEY)}` : '';
+  const indices = Array.from({ length: expectedItemCount }, (_, idx) => idx);
+
+  const itemDocs = await Promise.all(
+    indices.map(async (index) => {
+      const itemDocId = `${orderId}_item_${index}`;
+      const url = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/shops/${shopId}/websiteOrders/${encodeURIComponent(orderId)}/items/${encodeURIComponent(itemDocId)}${keyQuery}`;
+      const response = await fetch(url);
+      if (response.status === 404) {
+        return null;
+      }
+      if (!response.ok) {
+        const errText = await response.text();
+        if (isQuotaExceededResponse(response.status, errText)) {
+          throw new FirestoreQuotaExceededError('Daily Firestore read quota exceeded.');
+        }
+        return null;
+      }
+      const docJson = (await response.json()) as { fields?: Record<string, any> };
+      return docJson.fields || null;
+    })
+  );
+
+  if (itemDocs.some((fields) => !fields)) {
+    return null;
+  }
+  return itemDocs as Array<Record<string, any>>;
 }
 
 export function createCheckoutApp() {
@@ -778,18 +837,39 @@ export function createCheckoutApp() {
 
     const cleanedIdempotencyKey = idempotencyKey.trim();
     const cacheKey = `${CONFIGURED_SHOP_ID}:${cleanedIdempotencyKey}`;
+    const requestFingerprint = computePayloadFingerprint({
+      shopId: CONFIGURED_SHOP_ID,
+      customer: { name, phone, address, notes },
+      items: cartItems.map((item) => ({
+        productId: item.productId,
+        unitName: item.unitName.trim().slice(0, 40) || 'Unit',
+        quantity: item.quantity,
+      })),
+    });
 
-    // Return cached response for duplicate clicks without hitting Firestore
-    const cachedResponse = idempotencyResponseCache.get(cacheKey);
-    if (cachedResponse) {
-      res.status(200).json(cachedResponse);
+    // Return cached response for duplicate clicks only if the normalized payload matches
+    const cachedEntry = idempotencyResponseCache.get(cacheKey);
+    if (cachedEntry) {
+      if (cachedEntry.requestFingerprint !== requestFingerprint) {
+        res.status(409).json({
+          error: 'This idempotency key has already been used with a different checkout payload.',
+        });
+        return;
+      }
+      res.status(200).json(cachedEntry.response);
       return;
     }
 
-    // Coalesce concurrent requests with the same idempotencyKey
+    // Coalesce concurrent requests with the same idempotencyKey only if normalized payload matches
     const existingInFlight = inFlightIdempotencyMap.get(cacheKey);
     if (existingInFlight) {
-      const result = await existingInFlight;
+      if (existingInFlight.requestFingerprint !== requestFingerprint) {
+        res.status(409).json({
+          error: 'This idempotency key is already in use for a different checkout payload.',
+        });
+        return;
+      }
+      const result = await existingInFlight.promise;
       res.status(result.status).json(result.body);
       return;
     }
@@ -875,6 +955,25 @@ export function createCheckoutApp() {
         }
         const totalAmount = subtotal + deliveryFee;
 
+        const validatedFingerprint = computePayloadFingerprint({
+          shopId: CONFIGURED_SHOP_ID,
+          customer: { name, phone, address, notes },
+          itemCount: validatedLines.length,
+          totalQuantity,
+          subtotal,
+          deliveryFee,
+          totalAmount,
+          lines: validatedLines.map((line) => ({
+            productId: line.productId,
+            unitName: line.unitName,
+            conversionFactor: line.conversionFactor,
+            quantity: line.quantity,
+            baseQuantity: line.baseQuantity,
+            unitPrice: line.unitPrice,
+            lineTotal: line.lineTotal,
+          })),
+        });
+
         // Deterministic orderId derived from idempotencyKey so duplicate requests
         // cannot create duplicate order documents even across server restarts
         const idempotencyHash = crypto
@@ -917,7 +1016,7 @@ export function createCheckoutApp() {
               const storedDeliveryFee = readFirestoreFieldNumber(existingFields.deliveryFee);
               const storedTotalAmount = readFirestoreFieldNumber(existingFields.totalAmount);
 
-              const payloadMatches =
+              const headerMatches =
                 storedOrderNumber.length > 0 &&
                 existingFields.ownerUid?.stringValue === CONFIGURED_SHOP_ID &&
                 existingFields.shopId?.stringValue === CONFIGURED_SHOP_ID &&
@@ -931,18 +1030,74 @@ export function createCheckoutApp() {
                 storedDeliveryFee === deliveryFee &&
                 storedTotalAmount === totalAmount;
 
-              if (payloadMatches) {
-                const existingResponse: CheckoutSuccessResponse = {
-                  success: true,
+              if (headerMatches) {
+                const existingItemDocs = await fetchExistingWebsiteOrderItems(
+                  CONFIGURED_SHOP_ID,
                   orderId,
-                  orderNumber: storedOrderNumber,
-                  itemCount: storedItemCount,
-                  subtotal: storedSubtotal,
-                  deliveryFee: storedDeliveryFee,
-                  totalAmount: storedTotalAmount,
-                };
-                setCachedIdempotencyResponse(cacheKey, existingResponse);
-                return { status: 200, body: existingResponse };
+                  validatedLines.length
+                );
+
+                if (existingItemDocs && existingItemDocs.length === validatedLines.length) {
+                  const itemsMatch = existingItemDocs.every((itemFields, index) => {
+                    const line = validatedLines[index];
+                    return (
+                      itemFields.ownerUid?.stringValue === CONFIGURED_SHOP_ID &&
+                      itemFields.shopId?.stringValue === CONFIGURED_SHOP_ID &&
+                      itemFields.orderId?.stringValue === orderId &&
+                      String(itemFields.productId?.stringValue || '').trim() === line.productId &&
+                      String(itemFields.unitName?.stringValue || '').trim() === line.unitName &&
+                      readFirestoreFieldNumber(itemFields.conversionFactor) === line.conversionFactor &&
+                      readFirestoreFieldNumber(itemFields.quantity) === line.quantity &&
+                      readFirestoreFieldNumber(itemFields.baseQuantity) === line.baseQuantity &&
+                      readFirestoreFieldNumber(itemFields.unitPrice) === line.unitPrice &&
+                      readFirestoreFieldNumber(itemFields.lineTotal) === line.lineTotal
+                    );
+                  });
+
+                  if (itemsMatch) {
+                    const storedValidatedFingerprint = computePayloadFingerprint({
+                      shopId: existingFields.shopId?.stringValue,
+                      customer: {
+                        name: existingFields.customerName?.stringValue || '',
+                        phone: existingFields.customerPhone?.stringValue || '',
+                        address: existingFields.customerAddress?.stringValue || '',
+                        notes: String(existingFields.customerNotes?.stringValue || ''),
+                      },
+                      itemCount: storedItemCount,
+                      totalQuantity: storedTotalQuantity,
+                      subtotal: storedSubtotal,
+                      deliveryFee: storedDeliveryFee,
+                      totalAmount: storedTotalAmount,
+                      lines: existingItemDocs.map((itemFields) => ({
+                        productId: String(itemFields.productId?.stringValue || '').trim(),
+                        unitName: String(itemFields.unitName?.stringValue || '').trim(),
+                        conversionFactor: readFirestoreFieldNumber(itemFields.conversionFactor),
+                        quantity: readFirestoreFieldNumber(itemFields.quantity),
+                        baseQuantity: readFirestoreFieldNumber(itemFields.baseQuantity),
+                        unitPrice: readFirestoreFieldNumber(itemFields.unitPrice),
+                        lineTotal: readFirestoreFieldNumber(itemFields.lineTotal),
+                      })),
+                    });
+
+                    if (storedValidatedFingerprint === validatedFingerprint) {
+                      const existingResponse: CheckoutSuccessResponse = {
+                        success: true,
+                        orderId,
+                        orderNumber: storedOrderNumber,
+                        itemCount: storedItemCount,
+                        subtotal: storedSubtotal,
+                        deliveryFee: storedDeliveryFee,
+                        totalAmount: storedTotalAmount,
+                      };
+                      setCachedIdempotencyResponse(cacheKey, {
+                        requestFingerprint,
+                        validatedFingerprint,
+                        response: existingResponse,
+                      });
+                      return { status: 200, body: existingResponse };
+                    }
+                  }
+                }
               }
             }
           }
@@ -959,7 +1114,11 @@ export function createCheckoutApp() {
           totalAmount,
         };
 
-        setCachedIdempotencyResponse(cacheKey, successResponse);
+        setCachedIdempotencyResponse(cacheKey, {
+          requestFingerprint,
+          validatedFingerprint,
+          response: successResponse,
+        });
 
         return { status: 200, body: successResponse };
       } catch (err: any) {
@@ -1025,7 +1184,10 @@ export function createCheckoutApp() {
       }
     })();
 
-    inFlightIdempotencyMap.set(cacheKey, executionPromise);
+    inFlightIdempotencyMap.set(cacheKey, {
+      requestFingerprint,
+      promise: executionPromise,
+    });
     try {
       const result = await executionPromise;
       res.status(result.status).json(result.body);
@@ -1041,12 +1203,21 @@ async function startServer() {
   const app = createCheckoutApp();
 
   if (!IS_PROD) {
+    const httpServer = http.createServer(app);
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
+
+    httpServer.listen(PORT, '0.0.0.0', () => {
+      console.log(`CareMart Storefront Server listening on http://0.0.0.0:${PORT}`);
+    });
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distPath)) {
@@ -1055,11 +1226,11 @@ async function startServer() {
         res.sendFile(path.join(distPath, 'index.html'));
       });
     }
-  }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`CareMart Storefront Server listening on http://0.0.0.0:${PORT}`);
-  });
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`CareMart Storefront Server listening on http://0.0.0.0:${PORT}`);
+    });
+  }
 }
 
 // Start if executed directly
