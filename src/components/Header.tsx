@@ -44,7 +44,8 @@ export const Header: React.FC<HeaderProps> = ({
   const [logoFailed, setLogoFailed] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const desktopContainerRef = useRef<HTMLDivElement>(null);
+  const mobileContainerRef = useRef<HTMLDivElement>(null);
 
   const deferredQuery = useDeferredValue(searchQuery);
 
@@ -188,7 +189,10 @@ export const Header: React.FC<HeaderProps> = ({
 
   useEffect(() => {
     const handlePointerDownOutside = (e: PointerEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      const isInsideDesktop = desktopContainerRef.current?.contains(target);
+      const isInsideMobile = mobileContainerRef.current?.contains(target);
+      if (!isInsideDesktop && !isInsideMobile) {
         setIsFocused(false);
       }
     };
@@ -394,7 +398,7 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </button>
 
-        <div ref={containerRef} className="flex-1 max-w-xl hidden md:block relative">
+        <div ref={desktopContainerRef} className="flex-1 max-w-xl hidden md:block relative">
           <div className="relative">
             <Search
               className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#6B6862] pointer-events-none"
@@ -461,7 +465,7 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
       </div>
 
-      <div className="px-4 pb-2.5 md:hidden space-y-2 relative">
+      <div ref={mobileContainerRef} className="px-4 pb-2.5 md:hidden space-y-2 relative">
         <div className="relative">
           <Search
             className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#6B6862] pointer-events-none"
