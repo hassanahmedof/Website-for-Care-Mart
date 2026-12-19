@@ -232,45 +232,66 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
 
   return (
     <div className="space-y-5 sm:space-y-6">
-      {/* Slim Trust Strip — compact above-the-fold CRO bar keeping products immediately visible */}
-      <section
-        aria-label="Store assurances"
-        className="bg-[#FFF7F4] border border-[#EFE7E2] rounded-2xl px-4 py-3 sm:px-6 sm:py-3.5"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2.5">
-          <div className="min-w-0">
-            <h1 className="font-display text-base sm:text-xl font-bold text-[#43423E] tracking-tight leading-snug">
-              Gentle Care &amp; Hygiene Essentials for Your Family
-            </h1>
+      {/* Slim Trust Strip — hidden when searching or filtering so products jump above fold */}
+      {!hasActiveFilters && (
+        <section
+          aria-label="Store assurances"
+          className="bg-[#FFF7F4] border border-[#EFE7E2] rounded-2xl px-4 py-3 sm:px-6 sm:py-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2.5">
+            <div className="min-w-0">
+              <h1 className="font-display text-base sm:text-xl font-bold text-[#43423E] tracking-tight leading-snug">
+                Gentle Care &amp; Hygiene Essentials for Your Family
+              </h1>
+            </div>
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs font-medium text-[#43423E]">
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <ShieldCheck className="w-4 h-4 text-[#F46353] shrink-0" />
+                <span>100% Authentic</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <Banknote className="w-4 h-4 text-[#F46353] shrink-0" />
+                <span>Cash on Delivery</span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <Truck className="w-4 h-4 text-[#F46353] shrink-0" />
+                <span>Fast Delivery</span>
+              </span>
+              {meta?.phone && (
+                <a
+                  href={`tel:${meta.phone.replace(/\s+/g, '')}`}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap hover:text-[#C93B2C] transition-colors"
+                >
+                  <Phone className="w-4 h-4 text-[#F46353] shrink-0" />
+                  <span className="tabular-nums">{meta.phone}</span>
+                </a>
+              )}
+            </div>
           </div>
-          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs font-medium text-[#43423E]">
-            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-              <ShieldCheck className="w-4 h-4 text-[#F46353] shrink-0" />
-              <span>100% Authentic</span>
-            </span>
-            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-              <Banknote className="w-4 h-4 text-[#F46353] shrink-0" />
-              <span>Cash on Delivery</span>
-            </span>
-            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-              <Truck className="w-4 h-4 text-[#F46353] shrink-0" />
-              <span>Fast Delivery</span>
-            </span>
-            {meta?.phone && (
-              <a
-                href={`tel:${meta.phone.replace(/\s+/g, '')}`}
-                className="inline-flex items-center gap-1.5 whitespace-nowrap hover:text-[#C93B2C] transition-colors"
-              >
-                <Phone className="w-4 h-4 text-[#F46353] shrink-0" />
-                <span className="tabular-nums">{meta.phone}</span>
-              </a>
-            )}
-          </div>
-        </div>
-      </section>
+        </section>
+      )}
 
-      {/* Filter Toolbar & Category Bar */}
-      <div className="space-y-3.5">
+      {/* Filter Toolbar & Category Bar with catalog-results anchor and scroll-mt-28 */}
+      <div id="catalog-results" className="scroll-mt-28 space-y-3.5">
+        {hasActiveFilters && (
+          <div className="bg-[#FFF7F4] border border-[#EFE7E2] rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-2 h-2 rounded-full bg-[#C93B2C] shrink-0" />
+              <p className="text-sm font-bold text-[#43423E] tracking-tight truncate">
+                {filteredProducts.length} {filteredProducts.length === 1 ? 'result' : 'results'}
+                {trimmedDisplayQuery ? <span className="text-[#C93B2C]"> for “{trimmedDisplayQuery}”</span> : ''}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleResetFilters}
+              className="text-xs font-semibold text-[#C93B2C] hover:text-[#B03022] underline cursor-pointer shrink-0"
+            >
+              Clear filters
+            </button>
+          </div>
+        )}
+
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-baseline gap-2.5 min-w-0">
             <h2 className="font-display text-lg sm:text-xl font-bold text-[#43423E] tracking-tight whitespace-nowrap truncate">
@@ -278,7 +299,6 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
             </h2>
             <span className="text-xs sm:text-sm text-[#6B6862] tabular-nums whitespace-nowrap">
               {filteredProducts.length} {filteredProducts.length === 1 ? 'item' : 'items'}
-              {trimmedDisplayQuery ? ` for “${trimmedDisplayQuery}”` : ''}
             </span>
           </div>
 

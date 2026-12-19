@@ -200,8 +200,8 @@ export const Header: React.FC<HeaderProps> = ({
     if (!isFocused || suggestions.length === 0) {
       if (e.key === 'Enter') {
         setIsFocused(false);
-        const mainEl = document.querySelector('main');
-        if (mainEl) mainEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        const resultsEl = document.getElementById('catalog-results');
+        if (resultsEl) resultsEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
       return;
     }
@@ -218,8 +218,8 @@ export const Header: React.FC<HeaderProps> = ({
         handleSelectSuggestion(suggestions[highlightedIndex]);
       } else {
         setIsFocused(false);
-        const mainEl = document.querySelector('main');
-        if (mainEl) mainEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        const resultsEl = document.getElementById('catalog-results');
+        if (resultsEl) resultsEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
     } else if (e.key === 'Escape') {
       setIsFocused(false);
