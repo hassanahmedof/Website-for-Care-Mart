@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { X, MapPin, Phone, User, FileText, CheckCircle2, AlertCircle, Loader2, ShieldCheck } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { X, MapPin, Phone, User, FileText, CheckCircle2, AlertCircle, Loader2, ShieldCheck, Bookmark } from 'lucide-react';
 import type { CartItem, StorefrontMeta } from '../types/storefront';
 
 interface CheckoutModalProps {
@@ -7,6 +7,7 @@ interface CheckoutModalProps {
   onClose: () => void;
   items: CartItem[];
   meta: StorefrontMeta | null;
+  shopId?: string | null;
   onSubmitOrder: (customer: { name: string; phone: string; address: string; notes?: string }, deliveryFee: number) => Promise<void>;
 }
 
@@ -52,14 +53,34 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   onClose,
   items,
   meta,
+  shopId,
   onSubmitOrder,
 }) => {
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
   const [notes, setNotes] = useState('');
+  const [savedAddresses, setSavedAddresses] = useState<string[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!shopId || !isOpen) return;
+    try {
+      const saved = localStorage.getItem(`caremart_saved_addresses_${shopId}`);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          setSavedAddresses(parsed);
+          if (parsed.length > 0 && !address) {
+            setAddress(parsed[0]);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, [shopId, isOpen]);
 
   if (!isOpen) return null;
 
@@ -80,7 +101,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       return;
     }
 
-    // Validate phone: 10 to 15 digits / characters matching basic phone pattern
     const phoneRegex = /^[0-9+\-() ]{7,24}$/;
     if (!phoneRegex.test(cleanPhone)) {
       setErrorMsg('Please enter a valid phone or WhatsApp number (10–15 digits).');
@@ -90,6 +110,17 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     if (cleanAddress.length < 5) {
       setErrorMsg('Please enter a complete delivery address (at least 5 characters).');
       return;
+    }
+
+    // Save address to saved addresses in localStorage
+    if (shopId) {
+      try {
+        const current = new Set([cleanAddress, ...savedAddresses]);
+        const updated = Array.from(current).slice(0, 5);
+        localStorage.setItem(`caremart_saved_addresses_${shopId}`, JSON.stringify(updated));
+      } catch {
+        // ignore
+      }
     }
 
     setIsSubmitting(true);
@@ -116,11 +147,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       aria-modal="true"
       aria-label="Cash on Delivery Checkout"
     >
-      {/* Backdrop */}
       <div className="fixed inset-0 bg-[#43423E]/60 transition-opacity" onClick={onClose} />
 
       <div className="relative bg-white rounded-3xl max-w-lg w-full shadow-2xl border border-[#EFE7E2] overflow-hidden z-10 my-auto">
-        {/* Header */}
         <div className="px-6 py-5 bg-[#43423E] text-white flex items-center justify-between">
           <div>
             <h2 className="font-display text-lg sm:text-xl font-bold">Cash on Delivery Checkout</h2>
@@ -137,7 +166,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           </button>
         </div>
 
-        {/* Form Body */}
         <form onSubmit={handleSubmit} className="p-5 sm:p-6 space-y-4">
           {errorMsg && (
             <div className="bg-[#FFF0EE] border border-[#C93B2C]/30 text-[#99261A] px-4 py-3 rounded-xl text-sm flex items-start gap-2.5">
@@ -181,15 +209,37 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   className="w-full min-h-[44px] bg-[#FFF7F4] border border-[#EFE7E2] rounded-xl pl-10 pr-4 py-2.5 text-sm text-[#43423E] placeholder:text-[#6B6862] focus:outline-hidden focus:bg-white focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors"
                 />
               </div>
-              <span className="text-[11px] text-[#6B6862] mt-1 block">
-                We will call or WhatsApp to confirm your order before dispatch.
-              </span>
             </div>
 
             <div>
-              <label htmlFor="hz-checkout-address" className="block text-xs font-semibold text-[#43423E] mb-1">
-                Delivery Address <span className="text-[#C93B2C]">*</span>
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label htmlFor="hz-checkout-address" className="block text-xs font-semibold text-[#43423E]">
+                  Delivery Address <span className="text-[#C93B2C]">*</span>
+                </label>
+                {savedAddresses.length > 0 && (
+                  <span className="text-[11px] text-[#C93B2C] font-semibold flex items-center gap-1">
+                    <Bookmark className="w-3 h-3" /> Saved Addresses Available
+                  </span>
+                )}
+              </div>
+              {savedAddresses.length > 0 && (
+                <div className="mb-2">
+                  <select
+                    aria-label="Select saved delivery address"
+                    onChange={(e) => {
+                      if (e.target.value) setAddress(e.target.value);
+                    }}
+                    className="w-full min-h-[36px] bg-[#FFF7F4] border border-[#EFE7E2] rounded-xl px-3 text-xs text-[#43423E] focus:outline-hidden focus:border-[#C93B2C]"
+                  >
+                    <option value="">Select a saved address...</option>
+                    {savedAddresses.map((addr, idx) => (
+                      <option key={idx} value={addr}>
+                        {addr}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div className="relative">
                 <MapPin className="absolute left-3.5 top-3 w-4 h-4 text-[#6B6862] pointer-events-none" />
                 <textarea
@@ -215,14 +265,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   type="text"
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
-                  placeholder="e.g. Ring bell upon arrival, deliver after 4 PM"
+                  placeholder="e.g. Ring bell upon arrival"
                   className="w-full min-h-[44px] bg-[#FFF7F4] border border-[#EFE7E2] rounded-xl pl-10 pr-4 py-2.5 text-sm text-[#43423E] placeholder:text-[#6B6862] focus:outline-hidden focus:bg-white focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors"
                 />
               </div>
             </div>
           </div>
 
-          {/* Order Summary Box */}
           <div className="bg-[#FFF7F4] border border-[#EFE7E2] rounded-2xl p-4 space-y-2 text-sm">
             <h4 className="font-display font-bold text-[#43423E] text-xs mb-1.5">Order Summary</h4>
             <div className="flex justify-between text-[#6B6862]">

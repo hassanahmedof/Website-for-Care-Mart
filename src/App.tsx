@@ -2,13 +2,13 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import {
   Loader2,
   AlertTriangle,
-  WifiOff,
   RefreshCw,
   Phone,
   MapPin,
   ShieldCheck,
   ShoppingBag,
   ChevronDown,
+  Package,
 } from 'lucide-react';
 import {
   discoverShopId,
@@ -26,6 +26,8 @@ import { ProductGrid } from './components/ProductGrid';
 import { CartDrawer } from './components/CartDrawer';
 import { CheckoutModal, computeStorefrontDeliverySummary } from './components/CheckoutModal';
 import { OrderConfirmationModal } from './components/OrderConfirmationModal';
+import { OrderStatusModal } from './components/OrderStatusModal';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
 export default function App() {
   const [shopId, setShopId] = useState<string | null>(null);
@@ -44,6 +46,7 @@ export default function App() {
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
+  const [isOrderTrackerOpen, setIsOrderTrackerOpen] = useState(false);
   const [confirmedOrder, setConfirmedOrder] = useState<{
     orderId: string;
     orderNumber: string;
@@ -65,7 +68,6 @@ export default function App() {
     };
   }, []);
 
-  // Clean up stock alert timeout on unmount
   useEffect(() => {
     return () => {
       if (stockAlertTimeoutRef.current) {
@@ -87,7 +89,6 @@ export default function App() {
     }, 5000);
   };
 
-  // Monitor network online/offline state
   useEffect(() => {
     const handleOnline = () => setIsOffline(false);
     const handleOffline = () => setIsOffline(true);
@@ -100,7 +101,6 @@ export default function App() {
     };
   }, []);
 
-  // 1. Authoritatively discover/resolve shopId on mount
   useEffect(() => {
     let isMounted = true;
     discoverShopId()
@@ -118,7 +118,6 @@ export default function App() {
     };
   }, []);
 
-  // 2. Load catalog and meta from cached GET /api/catalog (plus manual / visible-tab refresh)
   const loadCatalogSnapshot = useCallback(async (options?: { background?: boolean }) => {
     if (isRefreshingRef.current) return;
     isRefreshingRef.current = true;
@@ -176,7 +175,6 @@ export default function App() {
     if (!shopId) return;
     void loadCatalogSnapshot();
 
-    // Automatic background refresh every 120s only while the tab is visible and not in quota cooldown
     const intervalId = setInterval(() => {
       if (
         typeof document !== 'undefined' &&
@@ -209,7 +207,6 @@ export default function App() {
     };
   }, [shopId, loadCatalogSnapshot]);
 
-  // 3. Load cart from localStorage scoped to shopId
   useEffect(() => {
     if (!shopId) return;
     try {
@@ -225,7 +222,6 @@ export default function App() {
     }
   }, [shopId]);
 
-  // 4. Save cart to localStorage and clamp against live catalog stock
   useEffect(() => {
     if (!shopId || catalog.length === 0) return;
 
@@ -238,7 +234,7 @@ export default function App() {
           );
           if (!prod || !prod.isActive || Number(prod.currentStock) <= 0) {
             clamped = true;
-            return null; // out of stock entirely
+            return null;
           }
           const maxBase = Number(prod.currentStock) || 0;
           if (item.baseQuantity > maxBase) {
@@ -268,7 +264,6 @@ export default function App() {
         );
       }
 
-      // Skip localStorage.setItem if cart items did not change
       const hasChanged =
         updated.length !== prevItems.length ||
         updated.some((item, idx) => {
@@ -296,7 +291,6 @@ export default function App() {
     });
   }, [catalog, shopId]);
 
-  // 4b. Inject compact dynamic ItemList/Product JSON-LD for SEO/AIO once catalog & meta load
   useEffect(() => {
     const activeItems = catalog.filter((item) => item.isActive).slice(0, 50);
     const scriptId = 'hifazat-catalog-jsonld';
@@ -517,7 +511,22 @@ export default function App() {
     if (!shopId) throw new Error('Shop not initialized.');
     const result = await submitCheckoutOrder(shopId, cartItems, customer, deliveryFee);
 
-    // Clear cart
+    try {
+      const existingOrders = JSON.parse(localStorage.getItem(`caremart_orders_${shopId}`) || '[]');
+      const newOrder = {
+        orderId: result.orderId,
+        orderNumber: result.orderNumber,
+        date: new Date().toISOString(),
+        items: [...cartItems],
+        totalAmount: result.totalAmount,
+        customer,
+        status: 'Order Placed' as const,
+      };
+      localStorage.setItem(`caremart_orders_${shopId}`, JSON.stringify([newOrder, ...existingOrders].slice(0, 10)));
+    } catch {
+      // ignore
+    }
+
     setCartItems([]);
     try {
       localStorage.removeItem(`caremart_cart_${shopId}`);
@@ -532,6 +541,17 @@ export default function App() {
       totalAmount: result.totalAmount,
     });
   };
+
+  const handleReorder = useCallback((itemsToReorder: CartItem[]) => {
+    if (!shopId) return;
+    setCartItems(itemsToReorder);
+    try {
+      localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(itemsToReorder));
+    } catch {
+      // ignore
+    }
+    setIsCartOpen(true);
+  }, [shopId]);
 
   const totalCartCount = cartItems.reduce((sum, i) => sum + i.quantity, 0);
   const totalCartSubtotal = cartItems.reduce((sum, i) => sum + i.quantity * i.unitPrice, 0);
@@ -593,10 +613,11 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#FFFCFA] text-[#43423E] flex flex-col selection:bg-[#FCECE5] selection:text-[#C93B2C]">
+      <OfflineIndicator />
+
       {isOffline && (
         <div className="bg-[#43423E] text-white text-xs font-medium py-2 px-4">
           <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-center gap-2 text-center">
-            <WifiOff className="w-4 h-4 text-[#F4A881] shrink-0" />
             <span>Offline mode: viewing cached catalog. Connect to place orders.</span>
             <button
               type="button"
@@ -635,6 +656,7 @@ export default function App() {
         onSearchChange={setSearchQuery}
         cartCount={totalCartCount}
         onOpenCart={handleOpenCart}
+        onOpenOrderTracker={() => setIsOrderTrackerOpen(true)}
       />
 
       {stockAlertMessage && (
@@ -653,7 +675,6 @@ export default function App() {
           onAddToCart={handleAddToCart}
         />
 
-        {/* Compact Accessible FAQ Accordion (native details/summary, zero JS overhead) */}
         <section
           aria-labelledby="faq-heading"
           className="bg-[#FFF7F4] border border-[#EFE7E2] rounded-2xl p-5 sm:p-7"
@@ -751,6 +772,14 @@ export default function App() {
             <p className="text-xs sm:text-sm text-[#6B6862] leading-relaxed">
               Trusted family, baby care, and hygiene essentials delivered with Cash on Delivery.
             </p>
+            <button
+              type="button"
+              onClick={() => setIsOrderTrackerOpen(true)}
+              className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#C93B2C] hover:underline cursor-pointer pt-1"
+            >
+              <Package className="w-3.5 h-3.5" />
+              <span>Track Orders &amp; View History</span>
+            </button>
           </div>
 
           <div className="flex flex-col sm:flex-row gap-6 sm:gap-10 text-xs sm:text-sm text-[#6B6862]">
@@ -795,7 +824,6 @@ export default function App() {
         </div>
       </footer>
 
-      {/* Mobile CRO Sticky Cart Bar */}
       {showMobileStickyCart && (
         <div className="fixed inset-x-0 bottom-0 z-40 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 md:hidden pointer-events-none">
           <button
@@ -817,7 +845,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Cart Drawer */}
       <CartDrawer
         isOpen={isCartOpen}
         onClose={handleCloseCart}
@@ -828,16 +855,23 @@ export default function App() {
         onProceedToCheckout={handleProceedToCheckout}
       />
 
-      {/* Checkout Modal */}
       <CheckoutModal
         isOpen={isCheckoutOpen}
         onClose={() => setIsCheckoutOpen(false)}
         items={cartItems}
         meta={meta}
+        shopId={shopId}
         onSubmitOrder={handleSubmitOrder}
       />
 
-      {/* Order Confirmation Modal */}
+      <OrderStatusModal
+        isOpen={isOrderTrackerOpen}
+        onClose={() => setIsOrderTrackerOpen(false)}
+        shopId={shopId}
+        meta={meta}
+        onReorder={handleReorder}
+      />
+
       <OrderConfirmationModal
         isOpen={Boolean(confirmedOrder)}
         orderNumber={confirmedOrder?.orderNumber || ''}

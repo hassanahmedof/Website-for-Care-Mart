@@ -1,7 +1,8 @@
 import React, { useState, useRef, useEffect, useMemo, useDeferredValue } from 'react';
-import { ShoppingBag, Search, Phone, X, ShieldCheck, Tag, Sparkles } from 'lucide-react';
+import { ShoppingBag, Search, Phone, X, ShieldCheck, Tag, Sparkles, Package } from 'lucide-react';
 import type { StorefrontCatalogItem, StorefrontMeta } from '../types/storefront';
 import { computeStorefrontDeliverySummary } from './CheckoutModal';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderProps {
   meta: StorefrontMeta | null;
@@ -10,6 +11,7 @@ interface HeaderProps {
   onSearchChange: (q: string) => void;
   cartCount: number;
   onOpenCart: () => void;
+  onOpenOrderTracker: () => void;
 }
 
 function normalizeSearchText(value: string): string {
@@ -37,6 +39,7 @@ export const Header: React.FC<HeaderProps> = ({
   onSearchChange,
   cartCount,
   onOpenCart,
+  onOpenOrderTracker,
 }) => {
   const [logoFailed, setLogoFailed] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
@@ -55,7 +58,6 @@ export const Header: React.FC<HeaderProps> = ({
 
   const brandName = meta?.shopName || 'Hifazat Kids & Hygiene Care';
 
-  // Extract popular categories for empty-state suggestion chips (up to 5)
   const popularCategories = useMemo(() => {
     const counts = new Map<string, number>();
     for (const p of catalog) {
@@ -69,7 +71,6 @@ export const Header: React.FC<HeaderProps> = ({
       .map(([cat]) => cat);
   }, [catalog]);
 
-  // Compute suggestions (max 6 total: up to 2 quick filter chips + product matches)
   const suggestions = useMemo<SearchSuggestionItem[]>(() => {
     const trimmed = deferredQuery.trim();
     const normQ = normalizeSearchText(trimmed);
@@ -78,7 +79,6 @@ export const Header: React.FC<HeaderProps> = ({
     const activeProducts = catalog.filter((p) => p.isActive);
 
     if (queryTokens.length === 0) {
-      // When empty and focused, show up to 6 popular products or quick items
       return activeProducts.slice(0, 6).map((p) => ({
         id: p.id,
         type: 'product' as const,
@@ -90,7 +90,6 @@ export const Header: React.FC<HeaderProps> = ({
       }));
     }
 
-    // Match brands & categories first (up to 2)
     const matchingBrands = new Set<string>();
     const matchingCategories = new Set<string>();
     for (const p of activeProducts) {
@@ -126,7 +125,6 @@ export const Header: React.FC<HeaderProps> = ({
       }
     }
 
-    // Match products with multi-token support
     const scoredProducts: { product: StorefrontCatalogItem; score: number }[] = [];
     for (const p of activeProducts) {
       const normName = normalizeSearchText(p.name || '');
@@ -168,8 +166,7 @@ export const Header: React.FC<HeaderProps> = ({
       inStock: (Number(p.currentStock) || 0) > 0,
     }));
 
-    const combined = [...brandCategoryItems, ...productItems];
-    return combined.slice(0, 6);
+    return [...brandCategoryItems, ...productItems].slice(0, 6);
   }, [catalog, deferredQuery]);
 
   const scrollToResults = () => {
@@ -182,7 +179,6 @@ export const Header: React.FC<HeaderProps> = ({
     });
   };
 
-  // Handle clicking a suggestion
   const handleSelectSuggestion = (item: SearchSuggestionItem) => {
     onSearchChange(item.title);
     setIsFocused(false);
@@ -190,7 +186,6 @@ export const Header: React.FC<HeaderProps> = ({
     scrollToResults();
   };
 
-  // Close dropdown on outside pointerdown
   useEffect(() => {
     const handlePointerDownOutside = (e: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
@@ -203,7 +198,7 @@ export const Header: React.FC<HeaderProps> = ({
     };
   }, []);
 
-  const handleKeyDown = (e: React.KeyboardEvent, _isMobile?: boolean) => {
+  const handleKeyDown = (e: React.KeyboardEvent) => {
     if (!isFocused || suggestions.length === 0) {
       if (e.key === 'Enter') {
         setIsFocused(false);
@@ -235,7 +230,6 @@ export const Header: React.FC<HeaderProps> = ({
   const renderDropdownContent = () => {
     if (!isFocused) return null;
     const showPopularCategories = searchQuery.trim().length === 0 && popularCategories.length > 0;
-
     if (suggestions.length === 0 && !showPopularCategories) return null;
 
     return (
@@ -336,7 +330,6 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header className="sticky top-0 z-30 bg-white border-b border-[#EFE7E2]">
-      {/* Slim single-line Warm Charcoal announcement bar */}
       <div className="bg-[#43423E] text-white text-[11px] sm:text-xs">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-8 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2 min-w-0 truncate font-medium">
@@ -344,21 +337,22 @@ export const Header: React.FC<HeaderProps> = ({
             <span aria-hidden="true" className="text-[#F4A881] shrink-0">·</span>
             <span className="truncate text-[#FCECE5]">{deliveryMessage}</span>
           </div>
-          {meta?.phone && (
-            <a
-              href={`tel:${meta.phone.replace(/\s+/g, '')}`}
-              className="hidden sm:inline-flex items-center gap-1.5 text-white hover:text-[#FCECE5] transition-colors whitespace-nowrap shrink-0 font-medium"
-            >
-              <Phone className="w-3.5 h-3.5 text-[#F4A881]" />
-              <span className="tabular-nums">{meta.phone}</span>
-            </a>
-          )}
+          <div className="flex items-center gap-3 shrink-0">
+            <PWAInstallButton />
+            {meta?.phone && (
+              <a
+                href={`tel:${meta.phone.replace(/\s+/g, '')}`}
+                className="hidden sm:inline-flex items-center gap-1.5 text-white hover:text-[#FCECE5] transition-colors whitespace-nowrap font-medium"
+              >
+                <Phone className="w-3.5 h-3.5 text-[#F4A881]" />
+                <span className="tabular-nums">{meta.phone}</span>
+              </a>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Main Navigation Row */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4 sm:gap-8">
-        {/* Brand Logo */}
         <button
           type="button"
           onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
@@ -400,7 +394,6 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </button>
 
-        {/* Desktop Search Bar with Auto-Suggestion Dropdown */}
         <div ref={containerRef} className="flex-1 max-w-xl hidden md:block relative">
           <div className="relative">
             <Search
@@ -438,27 +431,37 @@ export const Header: React.FC<HeaderProps> = ({
           {renderDropdownContent()}
         </div>
 
-        {/* Cart / Bag Trigger */}
-        <button
-          type="button"
-          onClick={onOpenCart}
-          className="relative flex items-center justify-center gap-2 min-h-[42px] bg-[#C93B2C] hover:bg-[#B03022] active:bg-[#99261A] text-white font-semibold px-4 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-2"
-          aria-label={`View shopping bag (${cartCount} items)`}
-        >
-          <ShoppingBag className="w-[18px] h-[18px] shrink-0" />
-          <span className="hidden sm:inline text-sm">Bag</span>
-          <span
-            className={`inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold tabular-nums ${
-              cartCount > 0 ? 'bg-white text-[#C93B2C]' : 'bg-white/20 text-white'
-            }`}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenOrderTracker}
+            className="hidden sm:inline-flex items-center gap-1.5 min-h-[42px] bg-[#FFF7F4] hover:bg-[#FCECE5] text-[#43423E] border border-[#EFE7E2] text-xs font-semibold px-3.5 rounded-xl transition-colors cursor-pointer"
+            aria-label="Track orders and history"
           >
-            {cartCount}
-          </span>
-        </button>
+            <Package className="w-4 h-4 text-[#F46353]" />
+            <span>Orders</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenCart}
+            className="relative flex items-center justify-center gap-2 min-h-[42px] bg-[#C93B2C] hover:bg-[#B03022] active:bg-[#99261A] text-white font-semibold px-4 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-2"
+            aria-label={`View shopping bag (${cartCount} items)`}
+          >
+            <ShoppingBag className="w-[18px] h-[18px] shrink-0" />
+            <span className="hidden sm:inline text-sm">Bag</span>
+            <span
+              className={`inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold tabular-nums ${
+                cartCount > 0 ? 'bg-white text-[#C93B2C]' : 'bg-white/20 text-white'
+              }`}
+            >
+              {cartCount}
+            </span>
+          </button>
+        </div>
       </div>
 
-      {/* Compact Mobile Search Bar with Auto-Suggestion Dropdown */}
-      <div className="px-4 pb-2.5 md:hidden relative">
+      <div className="px-4 pb-2.5 md:hidden space-y-2 relative">
         <div className="relative">
           <Search
             className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#6B6862] pointer-events-none"
@@ -471,7 +474,7 @@ export const Header: React.FC<HeaderProps> = ({
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             onFocus={() => setIsFocused(true)}
-            onKeyDown={(e) => handleKeyDown(e, true)}
+            onKeyDown={handleKeyDown}
             placeholder="Search baby care, diapers, wipes..."
             aria-label="Search products"
             aria-expanded={isFocused}
@@ -493,8 +496,20 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </div>
         {renderDropdownContent()}
+
+        <div className="flex sm:hidden items-center justify-between pt-1">
+          <button
+            type="button"
+            onClick={onOpenOrderTracker}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#C93B2C] bg-[#FFF7F4] border border-[#EFE7E2] px-3 py-1.5 rounded-lg"
+          >
+            <Package className="w-3.5 h-3.5" />
+            <span>Track Orders &amp; History</span>
+          </button>
+        </div>
       </div>
     </header>
   );
 };
 
+export default Header;
