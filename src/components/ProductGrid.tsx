@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useDeferredValue, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useDeferredValue, useEffect, useCallback, memo } from 'react';
 import {
   Search,
   ShieldCheck,
@@ -50,7 +50,7 @@ interface IndexedProduct {
   basePrice: number;
 }
 
-export const ProductGrid: React.FC<ProductGridProps> = ({
+const ProductGridComponent: React.FC<ProductGridProps> = ({
   products,
   meta,
   searchQuery,
@@ -515,3 +515,5 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
     </div>
   );
 };
+
+export const ProductGrid = memo(ProductGridComponent);

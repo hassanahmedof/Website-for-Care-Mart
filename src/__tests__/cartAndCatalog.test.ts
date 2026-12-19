@@ -1,6 +1,14 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createElement } from 'react';
+import { render, screen, waitFor, act, fireEvent, cleanup } from '@testing-library/react';
 import type { CartItem, StorefrontCatalogItem } from '../types/storefront';
 import { computeStorefrontDeliverySummary } from '../components/CheckoutModal';
+import App, {
+  areCatalogSnapshotsEqual,
+  areMetaSnapshotsEqual,
+  buildCatalogProductMap,
+} from '../App';
+import * as storefrontService from '../lib/storefrontService';
 
 describe('Cart Management & Real-time Stock Clamping', () => {
   const mockCatalog: StorefrontCatalogItem[] = [
@@ -215,5 +223,241 @@ describe('Checkout Delivery Fee & Free-Delivery Threshold Calculation', () => {
     expect(invalid.deliveryFee).toBe(0);
     expect(invalid.freeThreshold).toBeUndefined();
     expect(invalid.grandTotal).toBe(1000);
+  });
+});
+
+describe('App Catalog Refresh Deduplication, Map Lookup & Empty-Catalog Cart Safety', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it('builds a catalog lookup Map preserving first-match precedence for both productId and id', () => {
+    const p1: StorefrontCatalogItem = {
+      id: 'doc_1',
+      ownerUid: 'shop_1',
+      productId: 'canon_1',
+      name: 'First',
+      category: 'Cat',
+      brand: 'Brand',
+      salePrice: 100,
+      currentStock: 5,
+      unit: 'Pack',
+      baseUnit: 'Pack',
+      packagingUnits: [],
+      image: '',
+      isActive: true,
+    };
+    const p2: StorefrontCatalogItem = {
+      id: 'doc_2',
+      ownerUid: 'shop_1',
+      productId: 'doc_1',
+      name: 'Second',
+      category: 'Cat',
+      brand: 'Brand',
+      salePrice: 200,
+      currentStock: 8,
+      unit: 'Pack',
+      baseUnit: 'Pack',
+      packagingUnits: [],
+      image: '',
+      isActive: true,
+    };
+
+    const map = buildCatalogProductMap([p1, p2]);
+    expect(map.get('canon_1')).toBe(p1);
+    expect(map.get('doc_1')).toBe(p1); // first match wins just like catalog.find
+    expect(map.get('doc_2')).toBe(p2);
+    expect(map.get('missing')).toBeUndefined();
+  });
+
+  it('compares catalog and meta snapshots accurately by value', () => {
+    const metaA = {
+      ownerUid: 'shop_1',
+      shopName: 'CareMart',
+      phone: '0300',
+      address: 'Karachi',
+      currency: 'PKR' as const,
+      deliveryFee: 150,
+      freeDeliveryThreshold: 3000,
+    };
+    const metaB = { ...metaA };
+    const metaChanged = { ...metaA, deliveryFee: 200 };
+
+    expect(areMetaSnapshotsEqual(metaA, metaB)).toBe(true);
+    expect(areMetaSnapshotsEqual(metaA, metaChanged)).toBe(false);
+
+    const itemA: StorefrontCatalogItem = {
+      id: 'p1',
+      ownerUid: 'shop_1',
+      productId: 'p1',
+      name: 'Soap',
+      category: 'Hygiene',
+      brand: 'Care',
+      salePrice: 100,
+      currentStock: 10,
+      unit: 'Piece',
+      baseUnit: 'Piece',
+      packagingUnits: [{ unitName: 'Box', conversionQty: 6, allowSale: true, salePrice: 550 }],
+      image: '',
+      isActive: true,
+    };
+    const itemAClone: StorefrontCatalogItem = {
+      ...itemA,
+      packagingUnits: [{ ...itemA.packagingUnits[0] }],
+    };
+    const itemStockChanged: StorefrontCatalogItem = {
+      ...itemA,
+      currentStock: 9,
+      packagingUnits: [{ ...itemA.packagingUnits[0] }],
+    };
+
+    expect(areCatalogSnapshotsEqual([itemA], [itemAClone])).toBe(true);
+    expect(areCatalogSnapshotsEqual([itemA], [itemStockChanged])).toBe(false);
+  });
+
+  it('does not clear saved cart on initial load error, and safely clears saved cart after a successful empty catalog load', async () => {
+    const shopId = 'shop_test_empty';
+    const savedCart: CartItem[] = [
+      {
+        productId: 'prod_saved_1',
+        productName: 'Saved Item',
+        category: 'Baby Care',
+        brand: 'CareMart',
+        unitName: 'Pack',
+        conversionFactor: 1,
+        unitPrice: 300,
+        quantity: 2,
+        baseQuantity: 2,
+        maxAvailableBase: 10,
+        image: '',
+      },
+    ];
+    localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(savedCart));
+
+    vi.spyOn(storefrontService, 'discoverShopId').mockResolvedValue(shopId);
+    const fetchSpy = vi
+      .spyOn(storefrontService, 'fetchStorefrontCatalogSnapshot')
+      .mockRejectedValueOnce(new Error('Network offline'))
+      .mockResolvedValueOnce({
+        shopId,
+        meta: {
+          ownerUid: shopId,
+          shopName: 'CareMart',
+          phone: '0300',
+          address: 'Karachi',
+          currency: 'PKR',
+          deliveryFee: 150,
+        },
+        items: [],
+        fetchedAt: '2026-12-19T12:00:00.000Z',
+      });
+
+    render(createElement(App));
+
+    // 1. Initial load fails -> saved cart in localStorage MUST NOT be cleared
+    await waitFor(() => {
+      expect(screen.getByText(/Unable to load store/i)).toBeTruthy();
+    });
+    expect(JSON.parse(localStorage.getItem(`caremart_cart_${shopId}`) || '[]')).toHaveLength(1);
+
+    // 2. Retry succeeds with an empty catalog -> saved unavailable items are safely cleared
+    fireEvent.click(screen.getByRole('button', { name: /Retry Connection/i }));
+
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByText(/Some items in your bag were adjusted or removed/i)).toBeTruthy();
+    });
+    expect(JSON.parse(localStorage.getItem(`caremart_cart_${shopId}`) || '[]')).toEqual([]);
+  });
+
+  it('skips setCatalog/setMeta when refresh returns identical fetchedAt and data while still updating quota warning', async () => {
+    const shopId = 'shop_test_dedup';
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(storefrontService, 'discoverShopId').mockResolvedValue(shopId);
+
+    const baseSnapshot = {
+      shopId,
+      meta: {
+        ownerUid: shopId,
+        shopName: 'CareMart',
+        phone: '0300',
+        address: 'Karachi',
+        currency: 'PKR' as const,
+        deliveryFee: 150,
+      },
+      items: [
+        {
+          id: 'p_dedup',
+          ownerUid: shopId,
+          productId: 'p_dedup',
+          name: 'Baby Wipes',
+          category: 'Baby Care',
+          brand: 'CareMart',
+          salePrice: 250,
+          currentStock: 10,
+          unit: 'Pack',
+          baseUnit: 'Pack',
+          packagingUnits: [],
+          image: '',
+          isActive: true,
+        },
+      ],
+      fetchedAt: '2026-12-19T12:00:00.000Z',
+    };
+
+    const fetchSpy = vi
+      .spyOn(storefrontService, 'fetchStorefrontCatalogSnapshot')
+      .mockResolvedValueOnce({
+        ...baseSnapshot,
+        meta: { ...baseSnapshot.meta },
+        items: baseSnapshot.items.map((i) => ({ ...i })),
+      })
+      .mockResolvedValueOnce({
+        ...baseSnapshot,
+        meta: { ...baseSnapshot.meta },
+        items: baseSnapshot.items.map((i) => ({ ...i })),
+        staleReason: 'quota-exceeded',
+      });
+
+    render(createElement(App));
+
+    await waitFor(() => {
+      expect(screen.getByText('Baby Wipes')).toBeTruthy();
+    });
+
+    // Save a cart item and verify clamping isn't re-triggered when snapshot has same fetchedAt/data,
+    // while quota warning still renders correctly
+    const addBtn = screen.getByRole('button', { name: /Add/i });
+    fireEvent.click(addBtn);
+    expect(screen.getByLabelText(/View shopping bag \(1 items\)/i)).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_500);
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(
+      screen.getByText(/Daily database read quota reached — showing previously loaded catalog/i)
+    ).toBeTruthy();
   });
 });

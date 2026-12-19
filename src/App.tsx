@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Loader2,
   AlertTriangle,
@@ -29,10 +29,95 @@ import { OrderConfirmationModal } from './components/OrderConfirmationModal';
 import { OrderStatusModal } from './components/OrderStatusModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
+export function areMetaSnapshotsEqual(
+  prev: StorefrontMeta | null,
+  next: StorefrontMeta | null
+): boolean {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  return (
+    prev.ownerUid === next.ownerUid &&
+    prev.shopName === next.shopName &&
+    prev.phone === next.phone &&
+    prev.address === next.address &&
+    prev.currency === next.currency &&
+    prev.deliveryFee === next.deliveryFee &&
+    prev.freeDeliveryThreshold === next.freeDeliveryThreshold
+  );
+}
+
+function arePackagingUnitsEqual(
+  prev: StorefrontCatalogItem['packagingUnits'],
+  next: StorefrontCatalogItem['packagingUnits']
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.unitName !== b.unitName ||
+      a.conversionQty !== b.conversionQty ||
+      a.allowSale !== b.allowSale ||
+      a.salePrice !== b.salePrice ||
+      a.isDefaultSale !== b.isDefaultSale
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function areCatalogSnapshotsEqual(
+  prev: StorefrontCatalogItem[],
+  next: StorefrontCatalogItem[]
+): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.id !== b.id ||
+      a.ownerUid !== b.ownerUid ||
+      a.productId !== b.productId ||
+      a.name !== b.name ||
+      a.category !== b.category ||
+      a.brand !== b.brand ||
+      a.salePrice !== b.salePrice ||
+      a.currentStock !== b.currentStock ||
+      a.unit !== b.unit ||
+      a.baseUnit !== b.baseUnit ||
+      a.image !== b.image ||
+      a.isActive !== b.isActive ||
+      !arePackagingUnitsEqual(a.packagingUnits, b.packagingUnits)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function buildCatalogProductMap(
+  catalog: StorefrontCatalogItem[]
+): Map<string, StorefrontCatalogItem> {
+  const map = new Map<string, StorefrontCatalogItem>();
+  for (const prod of catalog) {
+    if (prod.productId && !map.has(prod.productId)) {
+      map.set(prod.productId, prod);
+    }
+    if (prod.id && !map.has(prod.id)) {
+      map.set(prod.id, prod);
+    }
+  }
+  return map;
+}
+
 export default function App() {
   const [shopId, setShopId] = useState<string | null>(null);
   const [meta, setMeta] = useState<StorefrontMeta | null>(null);
   const [catalog, setCatalog] = useState<StorefrontCatalogItem[]>([]);
+  const [hasLoadedCatalog, setHasLoadedCatalog] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [initError, setInitError] = useState<string | null>(null);
   const [isOffline, setIsOffline] = useState(
@@ -59,6 +144,11 @@ export default function App() {
   const isRefreshingRef = useRef(false);
   const hasLoadedInitialRef = useRef(false);
   const lastSyncedAtRef = useRef<string | null>(null);
+  const lastSnapshotRef = useRef<{
+    fetchedAt: string;
+    meta: StorefrontMeta | null;
+    items: StorefrontCatalogItem[];
+  } | null>(null);
   const quotaCooldownUntilRef = useRef(0);
 
   useEffect(() => {
@@ -129,8 +219,31 @@ export default function App() {
       const snapshot = await fetchStorefrontCatalogSnapshot();
       if (!isMountedRef.current) return;
 
-      setMeta(snapshot.meta);
-      setCatalog(snapshot.items);
+      const prevSnapshot = lastSnapshotRef.current;
+      const canReusePrev =
+        hasLoadedInitialRef.current &&
+        prevSnapshot !== null &&
+        Boolean(snapshot.fetchedAt) &&
+        prevSnapshot.fetchedAt === snapshot.fetchedAt;
+
+      const isMetaUnchanged =
+        canReusePrev && areMetaSnapshotsEqual(prevSnapshot.meta, snapshot.meta);
+      const isCatalogUnchanged =
+        canReusePrev && areCatalogSnapshotsEqual(prevSnapshot.items, snapshot.items);
+
+      if (!isMetaUnchanged) {
+        setMeta(snapshot.meta);
+      }
+      if (!isCatalogUnchanged) {
+        setCatalog(snapshot.items);
+      }
+
+      lastSnapshotRef.current = {
+        fetchedAt: snapshot.fetchedAt || '',
+        meta: isMetaUnchanged && prevSnapshot ? prevSnapshot.meta : snapshot.meta,
+        items: isCatalogUnchanged && prevSnapshot ? prevSnapshot.items : snapshot.items,
+      };
+
       const syncedTimestamp = snapshot.fetchedAt || new Date().toISOString();
       lastSyncedAtRef.current = syncedTimestamp;
       if (snapshot.staleReason === 'quota-exceeded') {
@@ -144,6 +257,7 @@ export default function App() {
       }
       setInitError(null);
       hasLoadedInitialRef.current = true;
+      setHasLoadedCatalog(true);
       setIsLoading(false);
     } catch (err) {
       if (!isMountedRef.current) return;
@@ -222,16 +336,16 @@ export default function App() {
     }
   }, [shopId]);
 
+  const catalogProductMap = useMemo(() => buildCatalogProductMap(catalog), [catalog]);
+
   useEffect(() => {
-    if (!shopId || catalog.length === 0) return;
+    if (!shopId || !hasLoadedCatalog) return;
 
     setCartItems((prevItems) => {
       let clamped = false;
       const updated = prevItems
         .map((item) => {
-          const prod = catalog.find(
-            (p) => p.productId === item.productId || p.id === item.productId
-          );
+          const prod = catalogProductMap.get(item.productId);
           if (!prod || !prod.isActive || Number(prod.currentStock) <= 0) {
             clamped = true;
             return null;
@@ -289,7 +403,7 @@ export default function App() {
       }
       return updated;
     });
-  }, [catalog, shopId]);
+  }, [catalogProductMap, hasLoadedCatalog, shopId]);
 
   useEffect(() => {
     const activeItems = catalog.filter((item) => item.isActive).slice(0, 50);
