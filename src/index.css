@@ -54,6 +54,10 @@
     -ms-overflow-style: none;
     scrollbar-width: none;
   }
+  .product-card-deferred {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 340px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

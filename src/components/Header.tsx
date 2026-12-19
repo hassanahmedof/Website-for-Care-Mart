@@ -62,15 +62,28 @@ export const Header: React.FC<HeaderProps> = ({
           aria-label={brandName}
         >
           {!logoFailed ? (
-            <img
-              src="/hifazat-logo.svg"
-              alt="Hifazat Kids & Hygiene Care"
-              width={186}
-              height={38}
-              decoding="async"
-              onError={() => setLogoFailed(true)}
-              className="h-9 sm:h-[38px] w-auto object-contain block"
-            />
+            <span className="flex items-center gap-2.5 whitespace-nowrap">
+              <span className="w-[42px] h-[42px] sm:w-[46px] sm:h-[46px] overflow-hidden shrink-0 block">
+                <img
+                  src="/Hifazat-Logo.svg"
+                  alt=""
+                  aria-hidden="true"
+                  width={46}
+                  height={63}
+                  decoding="async"
+                  onError={() => setLogoFailed(true)}
+                  className="w-full h-full object-cover object-top block"
+                />
+              </span>
+              <span className="flex flex-col items-start leading-none">
+                <span className="font-display font-extrabold text-[20px] sm:text-[22px] tracking-tight text-[#43423E]">
+                  Hifazat
+                </span>
+                <span className="text-[10px] sm:text-[10.5px] font-semibold uppercase tracking-[0.14em] text-[#6B6862] mt-1">
+                  Kids &amp; Hygiene Care
+                </span>
+              </span>
+            </span>
           ) : (
             <span className="flex items-center gap-2 whitespace-nowrap">
               <span className="w-9 h-9 rounded-xl bg-[#FCECE5] border border-[#F46353]/40 flex items-center justify-center shrink-0">

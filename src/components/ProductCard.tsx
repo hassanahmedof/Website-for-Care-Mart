@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, memo } from 'react';
 import { Package, Plus, Check, Minus } from 'lucide-react';
 import type { StorefrontCatalogItem, StorefrontPackagingOption } from '../types/storefront';
 
@@ -14,7 +14,7 @@ interface ProductCardProps {
   ) => void;
 }
 
-export const ProductCard: React.FC<ProductCardProps> = ({
+const ProductCardComponent: React.FC<ProductCardProps> = ({
   product,
   isAboveFold = false,
   onAddToCart,
@@ -22,22 +22,23 @@ export const ProductCard: React.FC<ProductCardProps> = ({
   const baseUnit = product.baseUnit || product.unit || 'Piece';
   const basePrice = Number(product.salePrice) || 0;
 
-  const validPkgs: StorefrontPackagingOption[] = (product.packagingUnits || []).filter(
-    (p) => p && p.unitName && Number(p.conversionQty) > 0 && p.allowSale !== false
-  );
-
-  const unitsList = [
-    {
-      unitName: baseUnit,
-      conversionQty: 1,
-      salePrice: basePrice,
-    },
-    ...validPkgs.map((p) => ({
-      unitName: p.unitName,
-      conversionQty: Number(p.conversionQty),
-      salePrice: Number(p.salePrice) > 0 ? Number(p.salePrice) : basePrice * Number(p.conversionQty),
-    })),
-  ];
+  const unitsList = useMemo(() => {
+    const validPkgs: StorefrontPackagingOption[] = (product.packagingUnits || []).filter(
+      (p) => p && p.unitName && Number(p.conversionQty) > 0 && p.allowSale !== false
+    );
+    return [
+      {
+        unitName: baseUnit,
+        conversionQty: 1,
+        salePrice: basePrice,
+      },
+      ...validPkgs.map((p) => ({
+        unitName: p.unitName,
+        conversionQty: Number(p.conversionQty),
+        salePrice: Number(p.salePrice) > 0 ? Number(p.salePrice) : basePrice * Number(p.conversionQty),
+      })),
+    ];
+  }, [baseUnit, basePrice, product.packagingUnits]);
 
   const [selectedUnitIdx, setSelectedUnitIdx] = useState(0);
   const [quantity, setQuantity] = useState(1);
@@ -84,15 +85,20 @@ export const ProductCard: React.FC<ProductCardProps> = ({
   };
 
   const metaParts = [product.brand, product.category].filter(Boolean);
+  const imageAlt = product.brand ? `${product.name} by ${product.brand}` : product.name;
 
   return (
-    <article className="bg-white rounded-2xl border border-[#EFE7E2] hover:border-[#DFD2CA] transition-colors flex flex-col overflow-hidden h-full">
+    <article
+      className={`bg-white rounded-2xl border border-[#EFE7E2] hover:border-[#DFD2CA] transition-colors flex flex-col overflow-hidden h-full min-w-0 ${
+        !isAboveFold ? 'product-card-deferred' : ''
+      }`}
+    >
       {/* Aspect-square image container (CLS = 0) */}
       <div className="relative aspect-square w-full bg-[#FFF7F4] overflow-hidden flex items-center justify-center">
         {product.image && !imgFailed ? (
           <img
             src={product.image}
-            alt={product.name}
+            alt={imageAlt}
             loading={isAboveFold ? 'eager' : 'lazy'}
             decoding="async"
             referrerPolicy="no-referrer"
@@ -231,3 +237,5 @@ export const ProductCard: React.FC<ProductCardProps> = ({
     </article>
   );
 };
+
+export const ProductCard = memo(ProductCardComponent);

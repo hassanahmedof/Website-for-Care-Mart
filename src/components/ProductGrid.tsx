@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useDeferredValue, useEffect, useCallback } from 'react';
 import {
   Search,
   ShieldCheck,
@@ -26,6 +26,24 @@ interface ProductGridProps {
 
 const PAGE_SIZE = 12;
 
+function normalizeSearchText(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+interface IndexedProduct {
+  product: StorefrontCatalogItem;
+  normName: string;
+  nameTokens: string[];
+  normBrand: string;
+  normCategory: string;
+  combined: string;
+  inStock: boolean;
+}
+
 export const ProductGrid: React.FC<ProductGridProps> = ({
   products,
   meta,
@@ -37,57 +55,181 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
   const [selectedBrand, setSelectedBrand] = useState<string>('All');
   const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
 
-  // Extract unique categories and brands
-  const categories = useMemo(() => {
-    const set = new Set<string>();
-    products.forEach((p) => {
-      if (p.category) set.add(p.category);
-    });
-    return ['All', ...Array.from(set).sort()];
+  // Defer filtering while typing so budget phones keep input INP crisp
+  const deferredQuery = useDeferredValue(searchQuery);
+
+  // Precompute normalized search index once per catalog change (active products only)
+  const indexedProducts = useMemo<IndexedProduct[]>(() => {
+    const active: IndexedProduct[] = [];
+    for (const p of products) {
+      if (!p.isActive) continue;
+      const pkgUnits = (p.packagingUnits || [])
+        .filter((u) => u && u.unitName && u.allowSale !== false)
+        .map((u) => u.unitName)
+        .join(' ');
+      const normName = normalizeSearchText(p.name || '');
+      const normBrand = normalizeSearchText(p.brand || '');
+      const normCategory = normalizeSearchText(p.category || '');
+      const normUnits = normalizeSearchText(
+        `${p.unit || ''} ${p.baseUnit || ''} ${pkgUnits}`
+      );
+      const combined = `${normName} ${normBrand} ${normCategory} ${normUnits}`.trim();
+      active.push({
+        product: p,
+        normName,
+        nameTokens: normName ? normName.split(' ') : [],
+        normBrand,
+        normCategory,
+        combined,
+        inStock: (Number(p.currentStock) || 0) > 0,
+      });
+    }
+    return active;
   }, [products]);
 
-  const brands = useMemo(() => {
-    const set = new Set<string>();
-    products.forEach((p) => {
-      if (p.brand) set.add(p.brand);
-    });
-    return ['All', ...Array.from(set).sort()];
-  }, [products]);
+  // Unique active categories with counts
+  const { categories, categoryCounts } = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entry of indexedProducts) {
+      const cat = entry.product.category;
+      if (cat) counts.set(cat, (counts.get(cat) || 0) + 1);
+    }
+    const sorted = Array.from(counts.keys()).sort((a, b) => a.localeCompare(b));
+    return {
+      categories: ['All', ...sorted],
+      categoryCounts: counts,
+    };
+  }, [indexedProducts]);
 
-  // Filter products client-side
-  const filteredProducts = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return products.filter((p) => {
-      if (!p.isActive) return false;
-      if (selectedCategory !== 'All' && p.category !== selectedCategory) return false;
-      if (selectedBrand !== 'All' && p.brand !== selectedBrand) return false;
+  // Reset category if catalog refreshes and removes it
+  useEffect(() => {
+    if (selectedCategory !== 'All' && !categoryCounts.has(selectedCategory)) {
+      setSelectedCategory('All');
+      setSelectedBrand('All');
+    }
+  }, [selectedCategory, categoryCounts]);
 
-      if (q) {
-        const nameMatch = (p.name || '').toLowerCase().includes(q);
-        const catMatch = (p.category || '').toLowerCase().includes(q);
-        const brandMatch = (p.brand || '').toLowerCase().includes(q);
-        if (!nameMatch && !catMatch && !brandMatch) return false;
+  // Available brands strictly derived from active products matching selectedCategory
+  const { brands, brandCounts, categoryTotal } = useMemo(() => {
+    const counts = new Map<string, number>();
+    let total = 0;
+    for (const entry of indexedProducts) {
+      if (selectedCategory !== 'All' && entry.product.category !== selectedCategory) {
+        continue;
       }
-      return true;
+      total += 1;
+      const brand = entry.product.brand;
+      if (brand) counts.set(brand, (counts.get(brand) || 0) + 1);
+    }
+    const sorted = Array.from(counts.keys()).sort((a, b) => a.localeCompare(b));
+    return {
+      brands: ['All', ...sorted],
+      brandCounts: counts,
+      categoryTotal: total,
+    };
+  }, [indexedProducts, selectedCategory]);
+
+  // Auto-reset brand if switching categories leaves previous brand unavailable
+  useEffect(() => {
+    if (selectedBrand !== 'All' && !brandCounts.has(selectedBrand)) {
+      setSelectedBrand('All');
+    }
+  }, [selectedBrand, brandCounts]);
+
+  // Reset pagination when search query changes
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [deferredQuery]);
+
+  // Multi-token ANY-order matching with relevance + stock ranking
+  const filteredProducts = useMemo(() => {
+    const normQuery = normalizeSearchText(deferredQuery);
+    const queryTokens = normQuery ? normQuery.split(' ') : [];
+
+    if (queryTokens.length === 0) {
+      const matched: IndexedProduct[] = [];
+      for (const entry of indexedProducts) {
+        if (selectedCategory !== 'All' && entry.product.category !== selectedCategory) continue;
+        if (selectedBrand !== 'All' && entry.product.brand !== selectedBrand) continue;
+        matched.push(entry);
+      }
+      matched.sort((a, b) => {
+        if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
+        return a.normName.localeCompare(b.normName);
+      });
+      return matched.map((e) => e.product);
+    }
+
+    const scored: { entry: IndexedProduct; score: number }[] = [];
+    for (const entry of indexedProducts) {
+      if (selectedCategory !== 'All' && entry.product.category !== selectedCategory) continue;
+      if (selectedBrand !== 'All' && entry.product.brand !== selectedBrand) continue;
+
+      let allMatch = true;
+      let tokenScore = 0;
+      let allTokensInName = true;
+
+      for (const tok of queryTokens) {
+        if (!entry.combined.includes(tok)) {
+          allMatch = false;
+          break;
+        }
+        if (entry.nameTokens.some((nt) => nt.startsWith(tok))) {
+          tokenScore += 40;
+        } else if (entry.normName.includes(tok)) {
+          tokenScore += 25;
+        } else {
+          allTokensInName = false;
+          if (entry.normBrand.includes(tok) || entry.normCategory.includes(tok)) {
+            tokenScore += 15;
+          } else {
+            tokenScore += 8;
+          }
+        }
+      }
+
+      if (!allMatch) continue;
+
+      let score = tokenScore;
+      if (entry.normName === normQuery) {
+        score += 1000;
+      } else if (entry.normName.startsWith(normQuery)) {
+        score += 600;
+      } else if (entry.normName.includes(normQuery)) {
+        score += 400;
+      } else if (allTokensInName) {
+        score += 250;
+      }
+
+      scored.push({ entry, score });
+    }
+
+    scored.sort((a, b) => {
+      if (a.entry.inStock !== b.entry.inStock) return a.entry.inStock ? -1 : 1;
+      if (b.score !== a.score) return b.score - a.score;
+      return a.entry.normName.localeCompare(b.entry.normName);
     });
-  }, [products, searchQuery, selectedCategory, selectedBrand]);
+
+    return scored.map((s) => s.entry.product);
+  }, [indexedProducts, deferredQuery, selectedCategory, selectedBrand]);
 
   const displayedProducts = useMemo(() => {
     return filteredProducts.slice(0, visibleCount);
   }, [filteredProducts, visibleCount]);
 
   const hasMore = visibleCount < filteredProducts.length;
+  const trimmedDisplayQuery = searchQuery.trim();
   const hasActiveFilters =
-    selectedCategory !== 'All' || selectedBrand !== 'All' || searchQuery.trim().length > 0;
+    selectedCategory !== 'All' || selectedBrand !== 'All' || trimmedDisplayQuery.length > 0;
 
-  const handleResetFilters = () => {
+  const handleResetFilters = useCallback(() => {
     setSelectedCategory('All');
     setSelectedBrand('All');
     setVisibleCount(PAGE_SIZE);
     if (onClearSearch) {
       onClearSearch();
     }
-  };
+  }, [onClearSearch]);
 
   return (
     <div className="space-y-5 sm:space-y-6">
@@ -132,12 +274,12 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
       <div className="space-y-3">
         <div className="flex items-center justify-between gap-4">
           <div className="flex items-baseline gap-2.5 min-w-0">
-            <h2 className="font-display text-lg sm:text-xl font-bold text-[#43423E] tracking-tight whitespace-nowrap">
+            <h2 className="font-display text-lg sm:text-xl font-bold text-[#43423E] tracking-tight whitespace-nowrap truncate">
               {selectedCategory === 'All' ? 'Shop All' : selectedCategory}
             </h2>
             <span className="text-xs sm:text-sm text-[#6B6862] tabular-nums whitespace-nowrap">
               {filteredProducts.length} {filteredProducts.length === 1 ? 'item' : 'items'}
-              {searchQuery.trim() ? ` matching “${searchQuery.trim()}”` : ''}
+              {trimmedDisplayQuery ? ` for “${trimmedDisplayQuery}”` : ''}
             </span>
           </div>
 
@@ -152,7 +294,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
           )}
         </div>
 
-        {/* Horizontal Scrollable Category Filter Chips */}
+        {/* Horizontal Scrollable Category Filter Chips (>= 40px touch target) */}
         <div
           className="flex gap-2 overflow-x-auto pb-1 no-scrollbar -mx-4 px-4 sm:mx-0 sm:px-0"
           role="tablist"
@@ -160,6 +302,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
         >
           {categories.map((cat) => {
             const isActive = selectedCategory === cat;
+            const count = cat === 'All' ? indexedProducts.length : categoryCounts.get(cat) || 0;
             return (
               <button
                 key={cat}
@@ -169,20 +312,33 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
                 onClick={() => {
                   setSelectedCategory(cat);
                   setVisibleCount(PAGE_SIZE);
+                  if (cat !== 'All' && selectedBrand !== 'All') {
+                    const exists = indexedProducts.some(
+                      (e) => e.product.category === cat && e.product.brand === selectedBrand
+                    );
+                    if (!exists) setSelectedBrand('All');
+                  }
                 }}
-                className={`min-h-[40px] text-sm px-4 py-2 rounded-full font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-1 ${
+                className={`min-h-[40px] inline-flex items-center gap-1.5 text-sm px-4 py-2 rounded-full font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-1 ${
                   isActive
                     ? 'bg-[#43423E] text-white border border-[#43423E]'
                     : 'bg-white text-[#43423E] border border-[#EFE7E2] hover:bg-[#FFF7F4] hover:border-[#F46353]/50'
                 }`}
               >
-                {cat}
+                <span>{cat}</span>
+                <span
+                  className={`text-[11px] font-medium tabular-nums ${
+                    isActive ? 'text-[#FCECE5]' : 'text-[#6B6862]'
+                  }`}
+                >
+                  {count}
+                </span>
               </button>
             );
           })}
         </div>
 
-        {/* Optional Brand Filter Strip */}
+        {/* Category-Synced Brand Filter Strip (>= 36px touch target) */}
         {brands.length > 2 && (
           <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar -mx-4 px-4 sm:mx-0 sm:px-0">
             <span className="text-xs text-[#6B6862] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0">
@@ -190,6 +346,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
             </span>
             {brands.map((b) => {
               const isActive = selectedBrand === b;
+              const count = b === 'All' ? categoryTotal : brandCounts.get(b) || 0;
               return (
                 <button
                   key={b}
@@ -198,13 +355,20 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
                     setSelectedBrand(b);
                     setVisibleCount(PAGE_SIZE);
                   }}
-                  className={`min-h-[34px] text-xs px-3 py-1 rounded-full font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] ${
+                  className={`min-h-[36px] inline-flex items-center gap-1 text-xs px-3 py-1.5 rounded-full font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] ${
                     isActive
                       ? 'bg-[#FCECE5] text-[#C93B2C] border border-[#C93B2C]/40 font-semibold'
                       : 'bg-white text-[#6B6862] border border-[#EFE7E2] hover:text-[#43423E] hover:border-[#DFD2CA]'
                   }`}
                 >
-                  {b}
+                  <span>{b}</span>
+                  <span
+                    className={`text-[11px] tabular-nums ${
+                      isActive ? 'text-[#C93B2C]/80' : 'text-[#6B6862]/80'
+                    }`}
+                  >
+                    {count}
+                  </span>
                 </button>
               );
             })}
@@ -214,7 +378,7 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
 
       {/* Product Grid */}
       {displayedProducts.length > 0 ? (
-        <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5 sm:gap-5 lg:gap-6">
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5 sm:gap-5 lg:gap-6">
           {displayedProducts.map((p, idx) => (
             <ProductCard
               key={p.id}

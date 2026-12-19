@@ -1,5 +1,15 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { Loader2, AlertTriangle, WifiOff, RefreshCw, Phone, MapPin, ShieldCheck, ShoppingBag } from 'lucide-react';
+import {
+  Loader2,
+  AlertTriangle,
+  WifiOff,
+  RefreshCw,
+  Phone,
+  MapPin,
+  ShieldCheck,
+  ShoppingBag,
+  ChevronDown,
+} from 'lucide-react';
 import {
   discoverShopId,
   fetchStorefrontCatalogSnapshot,
@@ -14,7 +24,7 @@ import type {
 import { Header } from './components/Header';
 import { ProductGrid } from './components/ProductGrid';
 import { CartDrawer } from './components/CartDrawer';
-import { CheckoutModal } from './components/CheckoutModal';
+import { CheckoutModal, computeStorefrontDeliverySummary } from './components/CheckoutModal';
 import { OrderConfirmationModal } from './components/OrderConfirmationModal';
 
 export default function App() {
@@ -286,7 +296,92 @@ export default function App() {
     });
   }, [catalog, shopId]);
 
-  const handleAddToCart = (
+  // 4b. Inject compact dynamic ItemList/Product JSON-LD for SEO/AIO once catalog & meta load
+  useEffect(() => {
+    const activeItems = catalog.filter((item) => item.isActive).slice(0, 50);
+    const scriptId = 'hifazat-catalog-jsonld';
+    const existing = document.getElementById(scriptId);
+
+    if (activeItems.length === 0 && !meta) {
+      if (existing) existing.remove();
+      return;
+    }
+
+    const origin =
+      typeof window !== 'undefined' && window.location.origin ? window.location.origin : '';
+    const storeName = meta?.shopName || 'Hifazat Kids & Hygiene Care';
+
+    const payload = {
+      '@context': 'https://schema.org',
+      '@type': 'ItemList',
+      name: `${storeName} Product Catalog`,
+      numberOfItems: activeItems.length,
+      itemListElement: activeItems.map((item, idx) => {
+        const price = Number(item.salePrice);
+        const inStock = (Number(item.currentStock) || 0) > 0;
+        const productNode: Record<string, unknown> = {
+          '@type': 'Product',
+          name: item.name,
+          image: item.image || `${origin}/Hifazat-Logo.svg`,
+          offers: {
+            '@type': 'Offer',
+            priceCurrency: 'PKR',
+            price: Number.isFinite(price) && price >= 0 ? price : 0,
+            availability: inStock
+              ? 'https://schema.org/InStock'
+              : 'https://schema.org/OutOfStock',
+            seller: {
+              '@type': 'Organization',
+              name: storeName,
+            },
+          },
+        };
+        if (item.brand) {
+          productNode.brand = { '@type': 'Brand', name: item.brand };
+        }
+        if (item.category) {
+          productNode.category = item.category;
+        }
+        return {
+          '@type': 'ListItem',
+          position: idx + 1,
+          item: productNode,
+        };
+      }),
+    };
+
+    const scriptEl =
+      (existing as HTMLScriptElement | null) || document.createElement('script');
+    scriptEl.id = scriptId;
+    scriptEl.type = 'application/ld+json';
+    scriptEl.textContent = JSON.stringify(payload);
+    if (!existing) {
+      document.head.appendChild(scriptEl);
+    }
+
+    return () => {
+      const node = document.getElementById(scriptId);
+      if (node) node.remove();
+    };
+  }, [catalog, meta]);
+
+  const handleClearSearch = useCallback(() => {
+    setSearchQuery('');
+  }, []);
+
+  const handleOpenCart = useCallback(() => {
+    setIsCartOpen(true);
+  }, []);
+
+  const handleCloseCart = useCallback(() => {
+    setIsCartOpen(false);
+  }, []);
+
+  const handleCloseConfirmation = useCallback(() => {
+    setConfirmedOrder(null);
+  }, []);
+
+  const handleAddToCart = useCallback((
     product: StorefrontCatalogItem,
     unitName: string,
     conversionFactor: number,
@@ -349,9 +444,9 @@ export default function App() {
       }
       return next;
     });
-  };
+  }, [shopId]);
 
-  const handleUpdateQuantity = (productId: string, unitName: string, delta: number) => {
+  const handleUpdateQuantity = useCallback((productId: string, unitName: string, delta: number) => {
     if (!shopId) return;
     setCartItems((prev) => {
       let didChange = false;
@@ -390,9 +485,9 @@ export default function App() {
       }
       return next;
     });
-  };
+  }, [shopId]);
 
-  const handleRemoveItem = (productId: string, unitName: string) => {
+  const handleRemoveItem = useCallback((productId: string, unitName: string) => {
     if (!shopId) return;
     setCartItems((prev) => {
       const next = prev.filter(
@@ -408,12 +503,12 @@ export default function App() {
       }
       return next;
     });
-  };
+  }, [shopId]);
 
-  const handleProceedToCheckout = () => {
+  const handleProceedToCheckout = useCallback(() => {
     setIsCartOpen(false);
     setIsCheckoutOpen(true);
-  };
+  }, []);
 
   const handleSubmitOrder = async (
     customer: { name: string; phone: string; address: string; notes?: string },
@@ -440,6 +535,13 @@ export default function App() {
 
   const totalCartCount = cartItems.reduce((sum, i) => sum + i.quantity, 0);
   const totalCartSubtotal = cartItems.reduce((sum, i) => sum + i.quantity * i.unitPrice, 0);
+  const { deliveryFeeSetting, freeThreshold } = computeStorefrontDeliverySummary(0, meta);
+  const faqDeliveryAnswer =
+    deliveryFeeSetting === 0
+      ? 'Delivery is currently free on all orders.'
+      : freeThreshold !== undefined && freeThreshold > 0
+      ? `Standard delivery is Rs. ${deliveryFeeSetting.toLocaleString()}, and delivery is free on orders of Rs. ${freeThreshold.toLocaleString()} or more. The exact total is shown automatically before you place your order.`
+      : `Standard delivery is Rs. ${deliveryFeeSetting.toLocaleString()}. The exact total is shown automatically in your bag and at checkout before you place your order.`;
   const showMobileStickyCart =
     cartItems.length > 0 && !isCartOpen && !isCheckoutOpen && !confirmedOrder;
 
@@ -531,7 +633,7 @@ export default function App() {
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
         cartCount={totalCartCount}
-        onOpenCart={() => setIsCartOpen(true)}
+        onOpenCart={handleOpenCart}
       />
 
       {stockAlertMessage && (
@@ -541,14 +643,85 @@ export default function App() {
         </div>
       )}
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-7">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-7 space-y-10 sm:space-y-12">
         <ProductGrid
           products={catalog}
           meta={meta}
           searchQuery={searchQuery}
-          onClearSearch={() => setSearchQuery('')}
+          onClearSearch={handleClearSearch}
           onAddToCart={handleAddToCart}
         />
+
+        {/* Compact Accessible FAQ Accordion (native details/summary, zero JS overhead) */}
+        <section
+          aria-labelledby="faq-heading"
+          className="bg-[#FFF7F4] border border-[#EFE7E2] rounded-2xl p-5 sm:p-7"
+        >
+          <div className="max-w-3xl space-y-4">
+            <h2
+              id="faq-heading"
+              className="font-display text-lg sm:text-xl font-bold text-[#43423E] tracking-tight"
+            >
+              Frequently Asked Questions
+            </h2>
+            <div className="divide-y divide-[#EFE7E2] border-y border-[#EFE7E2]">
+              <details className="group py-3.5">
+                <summary className="flex items-center justify-between gap-4 cursor-pointer list-none font-semibold text-sm text-[#43423E] focus:outline-hidden focus-visible:text-[#C93B2C]">
+                  <span>Is Cash on Delivery available?</span>
+                  <ChevronDown className="w-4 h-4 text-[#F46353] shrink-0 transition-transform duration-150 group-open:rotate-180" />
+                </summary>
+                <p className="mt-2 text-xs sm:text-sm text-[#6B6862] leading-relaxed pr-6">
+                  Yes. All orders can be placed with Cash on Delivery—simply pay in cash when your order arrives at your doorstep.
+                </p>
+              </details>
+
+              <details className="group py-3.5">
+                <summary className="flex items-center justify-between gap-4 cursor-pointer list-none font-semibold text-sm text-[#43423E] focus:outline-hidden focus-visible:text-[#C93B2C]">
+                  <span>How do delivery fees and free delivery work?</span>
+                  <ChevronDown className="w-4 h-4 text-[#F46353] shrink-0 transition-transform duration-150 group-open:rotate-180" />
+                </summary>
+                <p className="mt-2 text-xs sm:text-sm text-[#6B6862] leading-relaxed pr-6">
+                  {faqDeliveryAnswer}
+                </p>
+              </details>
+
+              <details className="group py-3.5">
+                <summary className="flex items-center justify-between gap-4 cursor-pointer list-none font-semibold text-sm text-[#43423E] focus:outline-hidden focus-visible:text-[#C93B2C]">
+                  <span>Are all products authentic and fresh?</span>
+                  <ChevronDown className="w-4 h-4 text-[#F46353] shrink-0 transition-transform duration-150 group-open:rotate-180" />
+                </summary>
+                <p className="mt-2 text-xs sm:text-sm text-[#6B6862] leading-relaxed pr-6">
+                  Yes. We stock 100% authentic baby care, hygiene, and family essentials, and live stock availability is checked automatically before confirming your order.
+                </p>
+              </details>
+
+              <details className="group py-3.5">
+                <summary className="flex items-center justify-between gap-4 cursor-pointer list-none font-semibold text-sm text-[#43423E] focus:outline-hidden focus-visible:text-[#C93B2C]">
+                  <span>How do I place an order or contact support?</span>
+                  <ChevronDown className="w-4 h-4 text-[#F46353] shrink-0 transition-transform duration-150 group-open:rotate-180" />
+                </summary>
+                <p className="mt-2 text-xs sm:text-sm text-[#6B6862] leading-relaxed pr-6">
+                  Add your items to the bag, tap Proceed to Checkout, enter your name, phone number, and delivery address, and place your Cash on Delivery order.
+                  {meta?.phone ? (
+                    <>
+                      {' '}
+                      For help, call us at{' '}
+                      <a
+                        href={`tel:${meta.phone.replace(/\s+/g, '')}`}
+                        className="font-semibold text-[#C93B2C] hover:text-[#B03022] underline tabular-nums"
+                      >
+                        {meta.phone}
+                      </a>
+                      .
+                    </>
+                  ) : (
+                    ' For help, reach out using the contact details in our footer.'
+                  )}
+                </p>
+              </details>
+            </div>
+          </div>
+        </section>
       </main>
 
       <footer
@@ -560,14 +733,14 @@ export default function App() {
           <div className="space-y-3 max-w-sm">
             {!footerLogoFailed ? (
               <img
-                src="/hifazat-logo.svg"
+                src="/Hifazat-Logo.svg"
                 alt="Hifazat Kids & Hygiene Care"
-                width={176}
-                height={36}
+                width={94}
+                height={128}
                 loading="lazy"
                 decoding="async"
                 onError={() => setFooterLogoFailed(true)}
-                className="h-9 w-auto object-contain block"
+                className="h-28 sm:h-32 w-auto object-contain block"
               />
             ) : (
               <span className="font-display font-bold text-lg text-[#43423E] block">
@@ -626,8 +799,8 @@ export default function App() {
         <div className="fixed inset-x-0 bottom-0 z-40 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 md:hidden pointer-events-none">
           <button
             type="button"
-            onClick={() => setIsCartOpen(true)}
-            className="pointer-events-auto w-full min-h-[52px] bg-[#43423E] hover:bg-[#2E2D2A] text-white rounded-full px-3 py-2 flex items-center justify-between gap-3 shadow-xl cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-2"
+            onClick={handleOpenCart}
+            className="pointer-events-auto w-full min-h-[52px] bg-[#43423E] hover:bg-[#2E2D2A] text-white rounded-full px-3 py-2 flex items-center justify-between gap-3 shadow-md cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-2"
             aria-label={`View cart: ${totalCartCount} items, Rs. ${totalCartSubtotal.toLocaleString()}`}
           >
             <span className="flex items-center gap-2.5 pl-1.5 min-w-0 text-sm font-medium">
@@ -646,7 +819,7 @@ export default function App() {
       {/* Cart Drawer */}
       <CartDrawer
         isOpen={isCartOpen}
-        onClose={() => setIsCartOpen(false)}
+        onClose={handleCloseCart}
         items={cartItems}
         meta={meta}
         onUpdateQuantity={handleUpdateQuantity}
@@ -669,7 +842,7 @@ export default function App() {
         orderNumber={confirmedOrder?.orderNumber || ''}
         totalAmount={confirmedOrder?.totalAmount || 0}
         meta={meta}
-        onClose={() => setConfirmedOrder(null)}
+        onClose={handleCloseConfirmation}
       />
     </div>
   );

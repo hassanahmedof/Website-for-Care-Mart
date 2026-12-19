@@ -1,0 +1,27 @@
+# Hifazat Kids & Hygiene Care
+
+> Online storefront for genuine baby care, kids essentials, family hygiene, and everyday household care items with Cash on Delivery (COD).
+
+## Overview
+- **Brand**: Hifazat Kids & Hygiene Care
+- **Payment Method**: Cash on Delivery (pay upon receiving your order)
+- **Currency**: Pakistani Rupee (PKR / Rs.)
+- **Product Authenticity**: 100% genuine, fresh-stock baby and family care items
+
+## What Customers Can Shop
+- Baby care essentials (diapers, wipes, lotions, powders, washes, oils)
+- Kids hygiene and daily care products
+- Family and personal hygiene essentials
+- Multi-unit packs and single-unit options when available
+
+## How to Order
+1. Browse by category, brand, or search by product name, brand, category, or pack size.
+2. Choose your preferred pack or unit size and quantity, then tap **Add**.
+3. Open your shopping bag and proceed to checkout.
+4. Enter your name, phone number, delivery address, and optional delivery notes.
+5. Place your **Cash on Delivery** order and pay when your parcel arrives.
+
+## Delivery & Support
+- Delivery fees and any free-delivery threshold are shown live at checkout and in the bag summary based on current store settings.
+- Live stock and prices are verified automatically when placing an order.
+- Direct phone support details appear in the store header and footer when configured.
