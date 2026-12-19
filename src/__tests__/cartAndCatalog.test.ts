@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import type { CartItem, StorefrontCatalogItem } from '../types/storefront';
+import { computeStorefrontDeliverySummary } from '../components/CheckoutModal';
 
 describe('Cart Management & Real-time Stock Clamping', () => {
   const mockCatalog: StorefrontCatalogItem[] = [
@@ -147,5 +148,72 @@ describe('Cart Management & Real-time Stock Clamping', () => {
 
     const grandTotal = subtotal + deliveryFee;
     expect(grandTotal).toBe(2200);
+  });
+});
+
+describe('Checkout Delivery Fee & Free-Delivery Threshold Calculation', () => {
+  it('treats configured deliveryFee of 0 as free delivery instead of falling back to 150', () => {
+    const result = computeStorefrontDeliverySummary(1000, {
+      deliveryFee: 0,
+      freeDeliveryThreshold: 5000,
+    });
+    expect(result.deliveryFeeSetting).toBe(0);
+    expect(result.deliveryFee).toBe(0);
+    expect(result.isFreeDelivery).toBe(true);
+    expect(result.grandTotal).toBe(1000);
+  });
+
+  it('treats configured freeDeliveryThreshold of 0 as no active threshold instead of falling back to 3000', () => {
+    const result = computeStorefrontDeliverySummary(1000, {
+      deliveryFee: 200,
+      freeDeliveryThreshold: 0,
+    });
+    expect(result.freeThreshold).toBeUndefined();
+    expect(result.deliveryFee).toBe(200);
+    expect(result.isFreeDelivery).toBe(false);
+    expect(result.grandTotal).toBe(1200);
+  });
+
+  it('matches server.ts when deliveryFee or freeDeliveryThreshold are missing', () => {
+    const bothMissing = computeStorefrontDeliverySummary(1000, null);
+    expect(bothMissing.deliveryFee).toBe(0);
+    expect(bothMissing.isFreeDelivery).toBe(true);
+    expect(bothMissing.freeThreshold).toBeUndefined();
+    expect(bothMissing.grandTotal).toBe(1000);
+
+    const thresholdMissing = computeStorefrontDeliverySummary(5000, {
+      deliveryFee: 250,
+    });
+    expect(thresholdMissing.deliveryFee).toBe(250);
+    expect(thresholdMissing.isFreeDelivery).toBe(false);
+    expect(thresholdMissing.grandTotal).toBe(5250);
+  });
+
+  it('applies normal positive deliveryFee below threshold and waives it at or above threshold', () => {
+    const below = computeStorefrontDeliverySummary(2999, {
+      deliveryFee: 150,
+      freeDeliveryThreshold: 3000,
+    });
+    expect(below.deliveryFee).toBe(150);
+    expect(below.isFreeDelivery).toBe(false);
+    expect(below.grandTotal).toBe(3149);
+
+    const atThreshold = computeStorefrontDeliverySummary(3000, {
+      deliveryFee: 150,
+      freeDeliveryThreshold: 3000,
+    });
+    expect(atThreshold.deliveryFee).toBe(0);
+    expect(atThreshold.isFreeDelivery).toBe(true);
+    expect(atThreshold.grandTotal).toBe(3000);
+  });
+
+  it('handles non-finite or negative values safely', () => {
+    const invalid = computeStorefrontDeliverySummary(1000, {
+      deliveryFee: Number.NaN,
+      freeDeliveryThreshold: -500,
+    });
+    expect(invalid.deliveryFee).toBe(0);
+    expect(invalid.freeThreshold).toBeUndefined();
+    expect(invalid.grandTotal).toBe(1000);
   });
 });

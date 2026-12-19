@@ -10,6 +10,43 @@ interface CheckoutModalProps {
   onSubmitOrder: (customer: { name: string; phone: string; address: string; notes?: string }, deliveryFee: number) => Promise<void>;
 }
 
+export function computeStorefrontDeliverySummary(
+  subtotal: number,
+  meta: Pick<StorefrontMeta, 'deliveryFee' | 'freeDeliveryThreshold'> | null | undefined
+): {
+  deliveryFeeSetting: number;
+  freeThreshold: number | undefined;
+  isFreeDelivery: boolean;
+  deliveryFee: number;
+  grandTotal: number;
+} {
+  const rawFee = meta?.deliveryFee;
+  const deliveryFeeSetting =
+    typeof rawFee === 'number' && Number.isFinite(rawFee)
+      ? Math.max(0, Math.round(rawFee))
+      : 0;
+
+  const rawThreshold = meta?.freeDeliveryThreshold;
+  const freeThreshold =
+    typeof rawThreshold === 'number' && Number.isFinite(rawThreshold) && rawThreshold > 0
+      ? rawThreshold
+      : undefined;
+
+  const qualifiesForFreeDelivery =
+    freeThreshold !== undefined && subtotal >= freeThreshold;
+  const deliveryFee = qualifiesForFreeDelivery ? 0 : deliveryFeeSetting;
+  const isFreeDelivery = deliveryFee === 0;
+  const grandTotal = subtotal + deliveryFee;
+
+  return {
+    deliveryFeeSetting,
+    freeThreshold,
+    isFreeDelivery,
+    deliveryFee,
+    grandTotal,
+  };
+}
+
 export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   isOpen,
   onClose,
@@ -27,11 +64,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   if (!isOpen) return null;
 
   const subtotal = items.reduce((sum, i) => sum + i.quantity * i.unitPrice, 0);
-  const deliveryFeeSetting = Number(meta?.deliveryFee) || 150;
-  const freeThreshold = Number(meta?.freeDeliveryThreshold) || 3000;
-  const isFreeDelivery = subtotal >= freeThreshold;
-  const deliveryFee = isFreeDelivery ? 0 : deliveryFeeSetting;
-  const grandTotal = subtotal + deliveryFee;
+  const { isFreeDelivery, deliveryFee, grandTotal } =
+    computeStorefrontDeliverySummary(subtotal, meta);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

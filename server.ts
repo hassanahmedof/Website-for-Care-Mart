@@ -27,18 +27,48 @@ if (!CONFIGURED_SHOP_ID) {
   throw new Error('Fatal Startup Error: VITE_PUBLIC_SHOP_ID environment variable is missing.');
 }
 
-// In-memory rate limiting: max 5 requests per 60s per IP
+// In-memory rate limiting: max 5 requests per 60s per IP (bounded size + expired-entry cleanup)
 const rateLimitMap = new Map<string, number[]>();
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 5;
+const RATE_LIMIT_MAX_ENTRIES = 10_000;
+let lastRateLimitCleanupAt = 0;
+
+function pruneExpiredRateLimits(now: number): void {
+  for (const [key, timestamps] of rateLimitMap.entries()) {
+    const valid = timestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+    if (valid.length === 0) {
+      rateLimitMap.delete(key);
+    } else if (valid.length !== timestamps.length) {
+      rateLimitMap.set(key, valid);
+    }
+  }
+  lastRateLimitCleanupAt = now;
+}
 
 function checkRateLimit(ip: string): boolean {
   const now = Date.now();
+  if (
+    now - lastRateLimitCleanupAt >= RATE_LIMIT_WINDOW_MS ||
+    rateLimitMap.size >= RATE_LIMIT_MAX_ENTRIES
+  ) {
+    pruneExpiredRateLimits(now);
+  }
+
   const timestamps = rateLimitMap.get(ip) || [];
   const valid = timestamps.filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
   if (valid.length >= RATE_LIMIT_MAX_REQUESTS) {
+    rateLimitMap.set(ip, valid);
     return false;
   }
+
+  if (!rateLimitMap.has(ip) && rateLimitMap.size >= RATE_LIMIT_MAX_ENTRIES) {
+    const oldestKey = rateLimitMap.keys().next().value;
+    if (oldestKey !== undefined) {
+      rateLimitMap.delete(oldestKey);
+    }
+  }
+
   valid.push(now);
   rateLimitMap.set(ip, valid);
   return true;
@@ -46,6 +76,7 @@ function checkRateLimit(ip: string): boolean {
 
 export function resetRateLimitsForTesting() {
   rateLimitMap.clear();
+  lastRateLimitCleanupAt = 0;
 }
 
 export interface CheckoutSuccessResponse {
