@@ -1286,8 +1286,8 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
       expect(warm.status).toBe(200);
       expect(warm.headers.get('x-catalog-stale')).toBeNull();
 
-      // Advance past 60s TTL and simulate 429 quota exhaustion
-      vi.advanceTimersByTime(65_000);
+      // Advance past 300s (5 min) TTL and simulate 429 quota exhaustion
+      vi.advanceTimersByTime(305_000);
       returnQuotaError = true;
 
       const stale = await fetch(`${started.serverUrl}/api/catalog`);
@@ -1525,5 +1525,99 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
     });
     expect(resDiffQty.status).toBe(409);
     expect(commitCount).toBe(1);
+  });
+
+  it('caches GET /api/catalog for 5 minutes (300_000ms) without affecting live checkout reads', async () => {
+    const started = await startTestServer();
+    server = started.server;
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let metaFetches = 0;
+    let queryFetches = 0;
+    let singleDocFetches = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = String(input);
+        if (urlStr.startsWith(started.serverUrl)) {
+          return originalFetch(input, init);
+        }
+        if (urlStr.includes('/storefront/meta')) {
+          metaFetches++;
+          return createMetaDocResponse(150, 3000);
+        }
+        if (urlStr.includes(':runQuery')) {
+          queryFetches++;
+          return new Response(
+            JSON.stringify([
+              {
+                document: {
+                  name: `projects/proj/databases/db/documents/shops/${SHOP_ID}/storefrontCatalog/prod_ttl_1`,
+                  fields: {
+                    ownerUid: { stringValue: SHOP_ID },
+                    productId: { stringValue: 'prod_ttl_1' },
+                    name: { stringValue: 'TTL Product' },
+                    salePrice: { integerValue: '200' },
+                    currentStock: { integerValue: '25' },
+                    unit: { stringValue: 'Pack' },
+                    isActive: { booleanValue: true },
+                  },
+                },
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (urlStr.includes('/storefrontCatalog/prod_ttl_1')) {
+          singleDocFetches++;
+          return createCatalogDocResponse('prod_ttl_1', { salePrice: 225, currentStock: 12, unit: 'Pack' });
+        }
+        if (urlStr.includes(':commit')) {
+          return new Response(JSON.stringify({ writeResults: [] }), { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      })
+    );
+
+    try {
+      const r1 = await fetch(`${started.serverUrl}/api/catalog`);
+      expect(r1.status).toBe(200);
+      expect(metaFetches).toBe(1);
+      expect(queryFetches).toBe(1);
+
+      // After 4 minutes (240_000ms), catalog is still cached with 0 extra Firestore reads
+      vi.advanceTimersByTime(240_000);
+      const r2 = await fetch(`${started.serverUrl}/api/catalog`);
+      expect(r2.status).toBe(200);
+      expect(metaFetches).toBe(1);
+      expect(queryFetches).toBe(1);
+
+      // Checkout still fetches live catalog item and meta immediately regardless of catalog cache
+      const checkoutRes = await fetch(`${started.serverUrl}/api/checkout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          shopId: SHOP_ID,
+          idempotencyKey: `ttl_live_checkout_${Date.now()}`,
+          customer: { name: 'Sara Ali', phone: '03001234567', address: 'Street 1, Lahore' },
+          items: [{ productId: 'prod_ttl_1', unitName: 'Pack', quantity: 2 }],
+        }),
+      });
+      expect(checkoutRes.status).toBe(200);
+      const checkoutJson = await checkoutRes.json();
+      expect(checkoutJson.subtotal).toBe(450); // 2 * 225 live price, not 200 cached price
+      expect(singleDocFetches).toBe(1);
+      expect(metaFetches).toBe(2);
+
+      // After another 65 seconds (305_000ms total > 300_000ms TTL), catalog cache expires and refreshes
+      vi.advanceTimersByTime(65_000);
+      const r3 = await fetch(`${started.serverUrl}/api/catalog`);
+      expect(r3.status).toBe(200);
+      expect(metaFetches).toBe(3);
+      expect(queryFetches).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

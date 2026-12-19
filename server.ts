@@ -187,7 +187,7 @@ export interface PublicCatalogSnapshotResponse {
   fetchedAt: string;
 }
 
-const CATALOG_CACHE_TTL_MS = 60_000;
+const CATALOG_CACHE_TTL_MS = 300_000;
 const CATALOG_QUOTA_BACKOFF_MS = 5 * 60_000;
 
 let cachedCatalogEntry: {

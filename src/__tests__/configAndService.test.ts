@@ -13,7 +13,10 @@ import {
   getCurrentCatalogShopId,
   setOnSnapshotForTesting,
 } from '../lib/storefrontService';
-import { buildCanonicalCheckoutPayload } from '../lib/checkoutFingerprint';
+import {
+  buildCanonicalCheckoutPayload,
+  normalizeCheckoutUnitName,
+} from '../lib/checkoutFingerprint';
 import { getSafePublicConfig } from '../lib/firebase';
 
 describe('Storefront Configuration & Isolation Safety', () => {
@@ -412,5 +415,83 @@ describe('Storefront Configuration & Isolation Safety', () => {
       global.fetch = originalFetch;
       resetCheckoutIdempotencyForTesting();
     }
+  });
+
+  it('canonicalizes buildCanonicalCheckoutPayload deterministically across item orders, unit normalization, shop/customer whitespace, productIds, and quantities', () => {
+    const baseInput = {
+      shopId: 'shop_xyz',
+      customer: {
+        name: 'Ayesha Khan',
+        phone: '03001234567',
+        address: 'House 12, Clifton, Karachi',
+        notes: 'Leave at reception',
+      },
+      items: [
+        { productId: 'prod_b', unitName: 'Pack', quantity: 2 },
+        { productId: 'prod_a', unitName: 'Bottle', quantity: 1 },
+      ],
+    };
+
+    const canonicalBase = buildCanonicalCheckoutPayload(baseInput);
+
+    // 1. Reordered items produce the exact same canonical payload
+    const reordered = buildCanonicalCheckoutPayload({
+      ...baseInput,
+      items: [baseInput.items[1], baseInput.items[0]],
+    });
+    expect(reordered).toEqual(canonicalBase);
+    expect(JSON.stringify(reordered)).toBe(JSON.stringify(canonicalBase));
+
+    // 2. Whitespace in shopId, customer fields, and productId/unitName is normalized consistently
+    const withWhitespace = buildCanonicalCheckoutPayload({
+      shopId: '  shop_xyz  ',
+      customer: {
+        name: '  Ayesha Khan ',
+        phone: ' 03001234567 ',
+        address: '  House 12, Clifton, Karachi  ',
+        notes: '  Leave at reception  ',
+      },
+      items: [
+        { productId: ' prod_a ', unitName: '  Bottle ', quantity: 1 },
+        { productId: ' prod_b ', unitName: ' Pack  ', quantity: 2 },
+      ],
+    });
+    expect(withWhitespace).toEqual(canonicalBase);
+
+    // 3. Different quantities produce different payloads
+    const diffQty = buildCanonicalCheckoutPayload({
+      ...baseInput,
+      items: [
+        { productId: 'prod_b', unitName: 'Pack', quantity: 3 },
+        { productId: 'prod_a', unitName: 'Bottle', quantity: 1 },
+      ],
+    });
+    expect(diffQty).not.toEqual(canonicalBase);
+
+    // 4. Different product IDs produce different payloads
+    const diffProduct = buildCanonicalCheckoutPayload({
+      ...baseInput,
+      items: [
+        { productId: 'prod_c', unitName: 'Pack', quantity: 2 },
+        { productId: 'prod_a', unitName: 'Bottle', quantity: 1 },
+      ],
+    });
+    expect(diffProduct).not.toEqual(canonicalBase);
+
+    // 5. Unit-name normalization trims, clamps to 40 chars, and falls back to 'Unit' when empty
+    expect(normalizeCheckoutUnitName('  Carton (12 Packs)  ')).toBe('Carton (12 Packs)');
+    expect(normalizeCheckoutUnitName('   ')).toBe('Unit');
+    const longUnit = 'A'.repeat(55);
+    expect(normalizeCheckoutUnitName(`  ${longUnit}  `)).toBe('A'.repeat(40));
+
+    const longUnitA = buildCanonicalCheckoutPayload({
+      ...baseInput,
+      items: [{ productId: 'prod_a', unitName: `  ${longUnit}  `, quantity: 1 }],
+    });
+    const longUnitB = buildCanonicalCheckoutPayload({
+      ...baseInput,
+      items: [{ productId: 'prod_a', unitName: 'A'.repeat(40), quantity: 1 }],
+    });
+    expect(longUnitA).toEqual(longUnitB);
   });
 });
