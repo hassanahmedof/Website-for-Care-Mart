@@ -137,14 +137,36 @@ export interface PublicCatalogSnapshotResponse {
 }
 
 const CATALOG_CACHE_TTL_MS = 60_000;
+const CATALOG_QUOTA_BACKOFF_MS = 5 * 60_000;
+
 let cachedCatalogEntry: {
   expiresAt: number;
   data: PublicCatalogSnapshotResponse;
 } | null = null;
+let lastGoodCatalogEntry: PublicCatalogSnapshotResponse | null = null;
+let catalogQuotaBackoffUntil = 0;
 let inFlightCatalogPromise: Promise<PublicCatalogSnapshotResponse> | null = null;
+
+class FirestoreQuotaExceededError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FirestoreQuotaExceededError';
+  }
+}
+
+function isQuotaExceededResponse(status: number, bodyText: string): boolean {
+  return (
+    status === 429 ||
+    bodyText.includes('RESOURCE_EXHAUSTED') ||
+    bodyText.includes('Quota limit exceeded') ||
+    bodyText.includes('Quota exceeded')
+  );
+}
 
 export function resetCatalogCacheForTesting() {
   cachedCatalogEntry = null;
+  lastGoodCatalogEntry = null;
+  catalogQuotaBackoffUntil = 0;
   inFlightCatalogPromise = null;
 }
 
@@ -235,6 +257,9 @@ async function fetchAuthoritativeCatalogItems(
 
       if (!response.ok) {
         const errText = await response.text();
+        if (isQuotaExceededResponse(response.status, errText)) {
+          throw new FirestoreQuotaExceededError('Daily Firestore read quota exceeded.');
+        }
         throw new Error(`Failed to fetch authoritative catalog item "${requestedId}": ${response.status} ${errText}`);
       }
 
@@ -284,6 +309,9 @@ async function fetchAuthoritativeMeta(shopId: string): Promise<AuthoritativeStor
   const response = await fetch(url);
   if (!response.ok) {
     const errText = await response.text();
+    if (isQuotaExceededResponse(response.status, errText)) {
+      throw new FirestoreQuotaExceededError('Daily Firestore read quota exceeded.');
+    }
     throw new Error(`Failed to fetch storefront metadata: ${response.status} ${errText}`);
   }
   const data = (await response.json()) as { fields?: Record<string, any> };
@@ -302,6 +330,9 @@ async function fetchPublicMeta(shopId: string): Promise<AuthoritativeStorefrontM
   }
   if (!response.ok) {
     const errText = await response.text();
+    if (isQuotaExceededResponse(response.status, errText)) {
+      throw new FirestoreQuotaExceededError('Daily Firestore read quota exceeded.');
+    }
     throw new Error(`Failed to fetch public storefront metadata: ${response.status} ${errText}`);
   }
   const data = (await response.json()) as { fields?: Record<string, any> };
@@ -354,6 +385,9 @@ async function fetchActivePublicCatalogItems(shopId: string): Promise<Authoritat
 
   if (!response.ok) {
     const errText = await response.text();
+    if (isQuotaExceededResponse(response.status, errText)) {
+      throw new FirestoreQuotaExceededError('Daily Firestore read quota exceeded.');
+    }
     throw new Error(`Failed to fetch public storefront catalog: ${response.status} ${errText}`);
   }
 
@@ -381,16 +415,28 @@ async function fetchActivePublicCatalogItems(shopId: string): Promise<Authoritat
 
 /**
  * Returns the cached public catalog + metadata (60s TTL) with in-flight request deduplication
- * so concurrent visitors trigger at most 1 Firestore read cycle.
+ * so concurrent visitors trigger at most 1 Firestore read cycle. During a 429 quota backoff,
+ * serves the last known good snapshot if available instead of hammering Firestore.
  */
-async function getCachedPublicCatalog(): Promise<PublicCatalogSnapshotResponse> {
+async function getCachedPublicCatalog(): Promise<{
+  snapshot: PublicCatalogSnapshotResponse;
+  staleReason?: 'quota-exceeded';
+}> {
   const now = Date.now();
   if (cachedCatalogEntry && cachedCatalogEntry.expiresAt > now) {
-    return cachedCatalogEntry.data;
+    return { snapshot: cachedCatalogEntry.data };
+  }
+
+  if (now < catalogQuotaBackoffUntil) {
+    if (lastGoodCatalogEntry) {
+      return { snapshot: lastGoodCatalogEntry, staleReason: 'quota-exceeded' };
+    }
+    throw new FirestoreQuotaExceededError('Daily Firestore read quota exceeded.');
   }
 
   if (inFlightCatalogPromise) {
-    return inFlightCatalogPromise;
+    const snapshot = await inFlightCatalogPromise;
+    return { snapshot };
   }
 
   inFlightCatalogPromise = (async () => {
@@ -410,12 +456,23 @@ async function getCachedPublicCatalog(): Promise<PublicCatalogSnapshotResponse> 
       expiresAt: Date.now() + CATALOG_CACHE_TTL_MS,
       data: snapshot,
     };
+    lastGoodCatalogEntry = snapshot;
+    catalogQuotaBackoffUntil = 0;
 
     return snapshot;
   })();
 
   try {
-    return await inFlightCatalogPromise;
+    const snapshot = await inFlightCatalogPromise;
+    return { snapshot };
+  } catch (err) {
+    if (err instanceof FirestoreQuotaExceededError) {
+      catalogQuotaBackoffUntil = Date.now() + CATALOG_QUOTA_BACKOFF_MS;
+      if (lastGoodCatalogEntry) {
+        return { snapshot: lastGoodCatalogEntry, staleReason: 'quota-exceeded' };
+      }
+    }
+    throw err;
   } finally {
     inFlightCatalogPromise = null;
   }
@@ -545,10 +602,26 @@ export function createCheckoutApp() {
   // Cached public catalog & storefront metadata endpoint (60s TTL + in-flight deduplication)
   app.get('/api/catalog', async (_req: Request, res: Response): Promise<void> => {
     try {
-      const snapshot = await getCachedPublicCatalog();
+      const { snapshot, staleReason } = await getCachedPublicCatalog();
       res.set('Cache-Control', 'public, max-age=60, s-maxage=60');
+      if (staleReason) {
+        res.set('X-Catalog-Stale', staleReason);
+      }
       res.status(200).json(snapshot);
     } catch (err) {
+      if (err instanceof FirestoreQuotaExceededError) {
+        const retryAfterSec = Math.max(
+          1,
+          Math.ceil((catalogQuotaBackoffUntil - Date.now()) / 1000)
+        );
+        res.set('Cache-Control', 'no-store');
+        res.set('Retry-After', String(retryAfterSec));
+        res.status(429).json({
+          error:
+            'Daily database read quota exceeded. Quota resets daily at midnight Pacific. Please try again later.',
+        });
+        return;
+      }
       console.error('[Server Catalog] Failed to load public storefront catalog:', err);
       res.set('Cache-Control', 'no-store');
       res.status(503).json({
@@ -781,6 +854,16 @@ export function createCheckoutApp() {
           return {
             status: 409,
             body: { error: 'This order has already been submitted. Please refresh to place a new order.' },
+          };
+        }
+
+        if (err instanceof FirestoreQuotaExceededError) {
+          return {
+            status: 429,
+            body: {
+              error:
+                'Daily database read quota exceeded. Quota resets daily at midnight Pacific. Please try again later.',
+            },
           };
         }
 

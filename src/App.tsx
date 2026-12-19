@@ -3,6 +3,7 @@ import { Loader2, Store, AlertTriangle, WifiOff, RefreshCw } from 'lucide-react'
 import {
   discoverShopId,
   fetchStorefrontCatalogSnapshot,
+  CatalogFetchError,
   submitCheckoutOrder,
 } from './lib/storefrontService';
 import type {
@@ -45,6 +46,7 @@ export default function App() {
   const isRefreshingRef = useRef(false);
   const hasLoadedInitialRef = useRef(false);
   const lastSyncedAtRef = useRef<string | null>(null);
+  const quotaCooldownUntilRef = useRef(0);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -123,19 +125,35 @@ export default function App() {
       const syncedTimestamp = snapshot.fetchedAt || new Date().toISOString();
       setLastSyncedAt(syncedTimestamp);
       lastSyncedAtRef.current = syncedTimestamp;
-      setRefreshWarning(null);
+      if (snapshot.staleReason === 'quota-exceeded') {
+        quotaCooldownUntilRef.current = Date.now() + 5 * 60_000;
+        setRefreshWarning(
+          'Daily database read quota reached — showing previously loaded catalog.'
+        );
+      } else {
+        quotaCooldownUntilRef.current = 0;
+        setRefreshWarning(null);
+      }
       setInitError(null);
       hasLoadedInitialRef.current = true;
       setIsLoading(false);
     } catch (err) {
       if (!isMountedRef.current) return;
+      const isQuotaError = err instanceof CatalogFetchError && err.status === 429;
+      if (isQuotaError) {
+        quotaCooldownUntilRef.current = Date.now() + 5 * 60_000;
+      }
       const errMsg =
         err instanceof Error ? err.message : 'Failed to load storefront catalog.';
       if (!hasLoadedInitialRef.current) {
         setInitError(errMsg);
         setIsLoading(false);
       } else {
-        setRefreshWarning('Showing previously loaded prices and stock. Tap Refresh to sync.');
+        setRefreshWarning(
+          isQuotaError
+            ? 'Daily database read quota reached — showing previously loaded prices and stock.'
+            : 'Showing previously loaded prices and stock. Tap Refresh to sync.'
+        );
       }
     } finally {
       isRefreshingRef.current = false;
@@ -149,25 +167,27 @@ export default function App() {
     if (!shopId) return;
     void loadCatalogSnapshot();
 
-    // Automatic background refresh every 90s only while the tab is visible
+    // Automatic background refresh every 120s only while the tab is visible and not in quota cooldown
     const intervalId = setInterval(() => {
       if (
         typeof document !== 'undefined' &&
         document.visibilityState === 'visible' &&
-        (typeof navigator === 'undefined' || navigator.onLine !== false)
+        (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+        Date.now() >= quotaCooldownUntilRef.current
       ) {
         void loadCatalogSnapshot({ background: true });
       }
-    }, 90_000);
+    }, 120_000);
 
     const handleVisibilityChange = () => {
       if (
         typeof document !== 'undefined' &&
         document.visibilityState === 'visible' &&
-        (typeof navigator === 'undefined' || navigator.onLine !== false)
+        (typeof navigator === 'undefined' || navigator.onLine !== false) &&
+        Date.now() >= quotaCooldownUntilRef.current
       ) {
         const lastTime = lastSyncedAtRef.current ? Date.parse(lastSyncedAtRef.current) : 0;
-        if (!lastTime || Date.now() - lastTime >= 60_000) {
+        if (!lastTime || Date.now() - lastTime >= 120_000) {
           void loadCatalogSnapshot({ background: true });
         }
       }

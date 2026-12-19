@@ -255,11 +255,21 @@ export function subscribeStorefrontCatalog(
   };
 }
 
+export class CatalogFetchError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'CatalogFetchError';
+    this.status = status;
+  }
+}
+
 export interface StorefrontCatalogSnapshot {
   shopId: string;
   meta: StorefrontMeta | null;
   items: StorefrontCatalogItem[];
   fetchedAt?: string;
+  staleReason?: string;
 }
 
 /**
@@ -280,7 +290,7 @@ export async function fetchStorefrontCatalogSnapshot(): Promise<StorefrontCatalo
       data && typeof data.error === 'string'
         ? data.error
         : `Failed to load catalog (HTTP ${response.status}).`;
-    throw new Error(errorMsg);
+    throw new CatalogFetchError(errorMsg, response.status);
   }
 
   const expectedShopId = resolveShopId();
@@ -297,11 +307,14 @@ export async function fetchStorefrontCatalogSnapshot(): Promise<StorefrontCatalo
     .map((item: Record<string, unknown>) => mapSafeCatalogItem(String(item.id || item.productId || ''), item))
     .filter((item: StorefrontCatalogItem) => item.ownerUid === safeShopId && item.isActive);
 
+  const staleReason = response.headers.get('X-Catalog-Stale') || undefined;
+
   return {
     shopId: safeShopId,
     meta: safeMeta,
     items: safeItems,
     fetchedAt: typeof data.fetchedAt === 'string' ? data.fetchedAt : undefined,
+    staleReason,
   };
 }
 

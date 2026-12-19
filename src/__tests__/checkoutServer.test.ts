@@ -692,4 +692,155 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
     expect(metaFetchCount).toBe(2);
     expect(checkoutJson.subtotal).toBe(800); // 2 * 400 (live price), NOT 700 (cached price)
   });
+
+  it('backs off on Firestore 429 RESOURCE_EXHAUSTED quota errors without spamming Firestore and returns HTTP 429 on catalog and checkout', async () => {
+    const started = await startTestServer();
+    server = started.server;
+
+    let metaCalls = 0;
+    let queryCalls = 0;
+    let commitCalled = false;
+
+    const quotaBody = JSON.stringify({
+      error: {
+        code: 429,
+        status: 'RESOURCE_EXHAUSTED',
+        message: "Quota limit exceeded. Cause - Quota exceeded for quota metric 'Free daily read units per project (free tier database)'",
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = String(input);
+        if (urlStr.startsWith(started.serverUrl)) {
+          return originalFetch(input, init);
+        }
+        if (urlStr.includes('/storefront/meta')) {
+          metaCalls++;
+          return new Response(quotaBody, { status: 429, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (urlStr.includes(':runQuery')) {
+          queryCalls++;
+          return new Response(quotaBody, { status: 429, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (urlStr.includes('/storefrontCatalog/')) {
+          return new Response(quotaBody, { status: 429, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (urlStr.includes(':commit')) {
+          commitCalled = true;
+          return new Response('{}', { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      })
+    );
+
+    const res1 = await fetch(`${started.serverUrl}/api/catalog`);
+    expect(res1.status).toBe(429);
+    expect(res1.headers.get('retry-after')).toBeTruthy();
+    const json1 = await res1.json();
+    expect(json1.error).toMatch(/Daily database read quota exceeded/);
+    expect(metaCalls).toBe(1);
+    expect(queryCalls).toBe(1);
+
+    // Subsequent catalog request during backoff window must NOT hit Firestore again
+    const res2 = await fetch(`${started.serverUrl}/api/catalog`);
+    expect(res2.status).toBe(429);
+    expect(metaCalls).toBe(1);
+    expect(queryCalls).toBe(1);
+
+    // Checkout must fail cleanly with HTTP 429 and never commit an order
+    const checkoutRes = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        shopId: SHOP_ID,
+        idempotencyKey: `quota_checkout_${Date.now()}`,
+        customer: { name: 'Ahmed Ali', phone: '03001234567', address: 'House 1, Street 2, Karachi' },
+        items: [{ productId: 'item1', unitName: 'Pack', quantity: 1 }],
+      }),
+    });
+    expect(checkoutRes.status).toBe(429);
+    expect(commitCalled).toBe(false);
+    const checkoutJson = await checkoutRes.json();
+    expect(checkoutJson.error).toMatch(/Daily database read quota exceeded/);
+  });
+
+  it('serves last known good catalog snapshot with X-Catalog-Stale during Firestore 429 quota backoff', async () => {
+    const started = await startTestServer();
+    server = started.server;
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let hitCount = 0;
+    let returnQuotaError = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = String(input);
+        if (urlStr.startsWith(started.serverUrl)) {
+          return originalFetch(input, init);
+        }
+        if (returnQuotaError) {
+          hitCount++;
+          return new Response(
+            JSON.stringify({ error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded' } }),
+            { status: 429, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (urlStr.includes('/storefront/meta')) {
+          return createMetaDocResponse(150, 4000);
+        }
+        if (urlStr.includes(':runQuery')) {
+          return new Response(
+            JSON.stringify([
+              {
+                document: {
+                  name: `projects/proj/databases/db/documents/shops/${SHOP_ID}/storefrontCatalog/prod_1`,
+                  fields: {
+                    ownerUid: { stringValue: SHOP_ID },
+                    productId: { stringValue: 'prod_1' },
+                    name: { stringValue: 'Soap Bar' },
+                    salePrice: { integerValue: '120' },
+                    currentStock: { integerValue: '15' },
+                    unit: { stringValue: 'Piece' },
+                    isActive: { booleanValue: true },
+                  },
+                },
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      })
+    );
+
+    try {
+      // Prime cache
+      const warm = await fetch(`${started.serverUrl}/api/catalog`);
+      expect(warm.status).toBe(200);
+      expect(warm.headers.get('x-catalog-stale')).toBeNull();
+
+      // Advance past 60s TTL and simulate 429 quota exhaustion
+      vi.advanceTimersByTime(65_000);
+      returnQuotaError = true;
+
+      const stale = await fetch(`${started.serverUrl}/api/catalog`);
+      expect(stale.status).toBe(200);
+      expect(stale.headers.get('x-catalog-stale')).toBe('quota-exceeded');
+      const staleJson = await stale.json();
+      expect(staleJson.items).toHaveLength(1);
+      expect(staleJson.items[0].name).toBe('Soap Bar');
+
+      const hitsAfterFirst429 = hitCount;
+      // Second request during backoff serves stale snapshot with zero additional Firestore reads
+      const stale2 = await fetch(`${started.serverUrl}/api/catalog`);
+      expect(stale2.status).toBe(200);
+      expect(stale2.headers.get('x-catalog-stale')).toBe('quota-exceeded');
+      expect(hitCount).toBe(hitsAfterFirst429);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
