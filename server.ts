@@ -718,6 +718,8 @@ async function fetchExistingWebsiteOrderItems(
 
 export function createCheckoutApp() {
   const app = express();
+  // Read real client IP behind single Firebase Hosting / Cloud Run reverse proxy so customers do not share one rate-limit bucket
+  app.set('trust proxy', 1);
 
   app.use(express.json({ limit: '64kb' }));
 
