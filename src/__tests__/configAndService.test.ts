@@ -3,16 +3,18 @@ import {
   resolveShopId,
   mapSafeCatalogItem,
   mapSafeStorefrontMeta,
-  subscribeStorefrontMeta,
-  subscribeStorefrontCatalog,
   fetchStorefrontCatalogSnapshot,
   submitCheckoutOrder,
   computeCheckoutPayloadSignature,
   resetCheckoutIdempotencyForTesting,
+} from '../lib/storefrontService';
+import {
+  subscribeStorefrontMeta,
+  subscribeStorefrontCatalog,
   getCurrentMetaShopId,
   getCurrentCatalogShopId,
   setOnSnapshotForTesting,
-} from '../lib/storefrontService';
+} from '../lib/storefrontRealtime';
 import {
   buildCanonicalCheckoutPayload,
   normalizeCheckoutUnitName,
