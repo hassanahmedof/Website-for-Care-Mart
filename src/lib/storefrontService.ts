@@ -13,6 +13,7 @@ import type {
   CartItem,
   StorefrontPackagingOption,
 } from '../types/storefront';
+import { buildCanonicalCheckoutPayload } from './checkoutFingerprint.ts';
 
 // Cache for active listeners to prevent duplicate Firestore snapshots
 let activeCatalogUnsub: Unsubscribe | null = null;
@@ -23,7 +24,7 @@ let currentCatalogShopId: string | null = null;
 let activeIdempotencyKey: string | null = null;
 let lastCheckoutSignature: string | null = null;
 
-function computeCheckoutPayloadSignature(
+export function computeCheckoutPayloadSignature(
   shopId: string,
   cartItems: CartItem[],
   customer: {
@@ -34,18 +35,14 @@ function computeCheckoutPayloadSignature(
   },
   deliveryFee: number
 ): string {
-  const itemsKey = cartItems
-    .map((item) => `${item.productId}:${item.unitName}:${item.quantity}`)
-    .sort()
-    .join('|');
+  const canonicalPayload = buildCanonicalCheckoutPayload({
+    shopId,
+    customer,
+    items: cartItems,
+  });
 
   return JSON.stringify({
-    shopId,
-    name: customer.name.trim(),
-    phone: customer.phone.trim(),
-    address: customer.address.trim(),
-    notes: (customer.notes || '').trim(),
-    itemsKey,
+    ...canonicalPayload,
     deliveryFee,
   });
 }

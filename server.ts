@@ -4,6 +4,12 @@ import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import {
+  buildCanonicalCheckoutPayload,
+  compareCanonicalValidatedLines,
+  normalizeCheckoutUnitName,
+  type CanonicalValidatedOrderLine,
+} from './src/lib/checkoutFingerprint.ts';
 
 dotenv.config();
 
@@ -837,15 +843,12 @@ export function createCheckoutApp() {
 
     const cleanedIdempotencyKey = idempotencyKey.trim();
     const cacheKey = `${CONFIGURED_SHOP_ID}:${cleanedIdempotencyKey}`;
-    const requestFingerprint = computePayloadFingerprint({
+    const canonicalRequestPayload = buildCanonicalCheckoutPayload({
       shopId: CONFIGURED_SHOP_ID,
       customer: { name, phone, address, notes },
-      items: cartItems.map((item) => ({
-        productId: item.productId,
-        unitName: item.unitName.trim().slice(0, 40) || 'Unit',
-        quantity: item.quantity,
-      })),
+      items: cartItems,
     });
+    const requestFingerprint = computePayloadFingerprint(canonicalRequestPayload);
 
     // Return cached response for duplicate clicks only if the normalized payload matches
     const cachedEntry = idempotencyResponseCache.get(cacheKey);
@@ -929,7 +932,7 @@ export function createCheckoutApp() {
           // Use authoritative catalog productId when available
           const authoritativeProductId = (prod.productId || prod.id || cartItem.productId).trim();
           const safeProductName = (prod.name || 'Unnamed Item').trim().slice(0, 180) || 'Unnamed Item';
-          const safeUnitName = cartItem.unitName.trim().slice(0, 40) || 'Unit';
+          const safeUnitName = normalizeCheckoutUnitName(cartItem.unitName);
 
           validatedLines.push({
             ownerUid: CONFIGURED_SHOP_ID,
@@ -955,15 +958,8 @@ export function createCheckoutApp() {
         }
         const totalAmount = subtotal + deliveryFee;
 
-        const validatedFingerprint = computePayloadFingerprint({
-          shopId: CONFIGURED_SHOP_ID,
-          customer: { name, phone, address, notes },
-          itemCount: validatedLines.length,
-          totalQuantity,
-          subtotal,
-          deliveryFee,
-          totalAmount,
-          lines: validatedLines.map((line) => ({
+        const canonicalValidatedLines: CanonicalValidatedOrderLine[] = validatedLines
+          .map((line) => ({
             productId: line.productId,
             unitName: line.unitName,
             conversionFactor: line.conversionFactor,
@@ -971,7 +967,18 @@ export function createCheckoutApp() {
             baseQuantity: line.baseQuantity,
             unitPrice: line.unitPrice,
             lineTotal: line.lineTotal,
-          })),
+          }))
+          .sort(compareCanonicalValidatedLines);
+
+        const validatedFingerprint = computePayloadFingerprint({
+          shopId: CONFIGURED_SHOP_ID,
+          customer: canonicalRequestPayload.customer,
+          itemCount: validatedLines.length,
+          totalQuantity,
+          subtotal,
+          deliveryFee,
+          totalAmount,
+          lines: canonicalValidatedLines,
         });
 
         // Deterministic orderId derived from idempotencyKey so duplicate requests
@@ -1038,63 +1045,75 @@ export function createCheckoutApp() {
                 );
 
                 if (existingItemDocs && existingItemDocs.length === validatedLines.length) {
-                  const itemsMatch = existingItemDocs.every((itemFields, index) => {
-                    const line = validatedLines[index];
-                    return (
+                  const allOwnershipValid = existingItemDocs.every(
+                    (itemFields) =>
                       itemFields.ownerUid?.stringValue === CONFIGURED_SHOP_ID &&
                       itemFields.shopId?.stringValue === CONFIGURED_SHOP_ID &&
-                      itemFields.orderId?.stringValue === orderId &&
-                      String(itemFields.productId?.stringValue || '').trim() === line.productId &&
-                      String(itemFields.unitName?.stringValue || '').trim() === line.unitName &&
-                      readFirestoreFieldNumber(itemFields.conversionFactor) === line.conversionFactor &&
-                      readFirestoreFieldNumber(itemFields.quantity) === line.quantity &&
-                      readFirestoreFieldNumber(itemFields.baseQuantity) === line.baseQuantity &&
-                      readFirestoreFieldNumber(itemFields.unitPrice) === line.unitPrice &&
-                      readFirestoreFieldNumber(itemFields.lineTotal) === line.lineTotal
-                    );
-                  });
+                      itemFields.orderId?.stringValue === orderId
+                  );
 
-                  if (itemsMatch) {
-                    const storedValidatedFingerprint = computePayloadFingerprint({
-                      shopId: existingFields.shopId?.stringValue,
-                      customer: {
-                        name: existingFields.customerName?.stringValue || '',
-                        phone: existingFields.customerPhone?.stringValue || '',
-                        address: existingFields.customerAddress?.stringValue || '',
-                        notes: String(existingFields.customerNotes?.stringValue || ''),
-                      },
-                      itemCount: storedItemCount,
-                      totalQuantity: storedTotalQuantity,
-                      subtotal: storedSubtotal,
-                      deliveryFee: storedDeliveryFee,
-                      totalAmount: storedTotalAmount,
-                      lines: existingItemDocs.map((itemFields) => ({
+                  if (allOwnershipValid) {
+                    const storedCanonicalLines: CanonicalValidatedOrderLine[] = existingItemDocs
+                      .map((itemFields) => ({
                         productId: String(itemFields.productId?.stringValue || '').trim(),
-                        unitName: String(itemFields.unitName?.stringValue || '').trim(),
+                        unitName: normalizeCheckoutUnitName(String(itemFields.unitName?.stringValue || '')),
                         conversionFactor: readFirestoreFieldNumber(itemFields.conversionFactor),
                         quantity: readFirestoreFieldNumber(itemFields.quantity),
                         baseQuantity: readFirestoreFieldNumber(itemFields.baseQuantity),
                         unitPrice: readFirestoreFieldNumber(itemFields.unitPrice),
                         lineTotal: readFirestoreFieldNumber(itemFields.lineTotal),
-                      })),
-                    });
+                      }))
+                      .sort(compareCanonicalValidatedLines);
 
-                    if (storedValidatedFingerprint === validatedFingerprint) {
-                      const existingResponse: CheckoutSuccessResponse = {
-                        success: true,
-                        orderId,
-                        orderNumber: storedOrderNumber,
+                    const itemsMatch =
+                      storedCanonicalLines.length === canonicalValidatedLines.length &&
+                      storedCanonicalLines.every((storedLine, index) => {
+                        const expectedLine = canonicalValidatedLines[index];
+                        return (
+                          storedLine.productId === expectedLine.productId &&
+                          storedLine.unitName === expectedLine.unitName &&
+                          storedLine.conversionFactor === expectedLine.conversionFactor &&
+                          storedLine.quantity === expectedLine.quantity &&
+                          storedLine.baseQuantity === expectedLine.baseQuantity &&
+                          storedLine.unitPrice === expectedLine.unitPrice &&
+                          storedLine.lineTotal === expectedLine.lineTotal
+                        );
+                      });
+
+                    if (itemsMatch) {
+                      const storedValidatedFingerprint = computePayloadFingerprint({
+                        shopId: existingFields.shopId?.stringValue,
+                        customer: {
+                          name: existingFields.customerName?.stringValue || '',
+                          phone: existingFields.customerPhone?.stringValue || '',
+                          address: existingFields.customerAddress?.stringValue || '',
+                          notes: String(existingFields.customerNotes?.stringValue || ''),
+                        },
                         itemCount: storedItemCount,
+                        totalQuantity: storedTotalQuantity,
                         subtotal: storedSubtotal,
                         deliveryFee: storedDeliveryFee,
                         totalAmount: storedTotalAmount,
-                      };
-                      setCachedIdempotencyResponse(cacheKey, {
-                        requestFingerprint,
-                        validatedFingerprint,
-                        response: existingResponse,
+                        lines: storedCanonicalLines,
                       });
-                      return { status: 200, body: existingResponse };
+
+                      if (storedValidatedFingerprint === validatedFingerprint) {
+                        const existingResponse: CheckoutSuccessResponse = {
+                          success: true,
+                          orderId,
+                          orderNumber: storedOrderNumber,
+                          itemCount: storedItemCount,
+                          subtotal: storedSubtotal,
+                          deliveryFee: storedDeliveryFee,
+                          totalAmount: storedTotalAmount,
+                        };
+                        setCachedIdempotencyResponse(cacheKey, {
+                          requestFingerprint,
+                          validatedFingerprint,
+                          response: existingResponse,
+                        });
+                        return { status: 200, body: existingResponse };
+                      }
                     }
                   }
                 }

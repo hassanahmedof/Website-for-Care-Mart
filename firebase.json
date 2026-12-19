@@ -45,6 +45,13 @@
     ],
     "rewrites": [
       {
+        "source": "/api/catalog",
+        "function": {
+          "functionId": "checkout",
+          "region": "asia-southeast1"
+        }
+      },
+      {
         "source": "/api/checkout",
         "function": {
           "functionId": "checkout",

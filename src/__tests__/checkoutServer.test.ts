@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import http from 'http';
+import fs from 'fs';
+import path from 'path';
 import {
   createCheckoutApp,
   resetRateLimitsForTesting,
@@ -1304,5 +1306,224 @@ describe('Server Authoritative Checkout API (Firestore REST Commit)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('routes /api/catalog in firebase.json before SPA fallback and returns JSON rather than index.html', async () => {
+    const firebaseConfig = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'firebase.json'), 'utf8')
+    );
+    const rewrites: Array<{ source: string; destination?: string; function?: { functionId: string; region: string } }> =
+      firebaseConfig.hosting.rewrites;
+
+    const catalogIndex = rewrites.findIndex((r) => r.source === '/api/catalog');
+    const checkoutIndex = rewrites.findIndex((r) => r.source === '/api/checkout');
+    const spaFallbackIndex = rewrites.findIndex((r) => r.source === '**');
+
+    expect(catalogIndex).toBeGreaterThanOrEqual(0);
+    expect(checkoutIndex).toBeGreaterThanOrEqual(0);
+    expect(spaFallbackIndex).toBeGreaterThan(catalogIndex);
+    expect(spaFallbackIndex).toBeGreaterThan(checkoutIndex);
+    expect(rewrites[catalogIndex].function).toEqual({
+      functionId: 'checkout',
+      region: 'asia-southeast1',
+    });
+    expect(rewrites[checkoutIndex].function).toEqual({
+      functionId: 'checkout',
+      region: 'asia-southeast1',
+    });
+    expect(rewrites[spaFallbackIndex].destination).toBe('/index.html');
+
+    // Verify Express app serves JSON for /api/catalog even when an SPA '*' HTML fallback is mounted afterward
+    const app = createCheckoutApp();
+    app.get('*', (_req, res) => {
+      res.status(200).type('html').send('<!doctype html><html><body>SPA Fallback</body></html>');
+    });
+
+    const started = await new Promise<{ server: http.Server; serverUrl: string }>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => {
+        const addr = s.address() as { port: number };
+        resolve({ server: s, serverUrl: `http://127.0.0.1:${addr.port}` });
+      });
+    });
+    server = started.server;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = String(input);
+        if (urlStr.startsWith(started.serverUrl)) {
+          return originalFetch(input, init);
+        }
+        if (urlStr.includes('/storefront/meta')) {
+          return createMetaDocResponse(150, 3000);
+        }
+        if (urlStr.includes(':runQuery')) {
+          return new Response(
+            JSON.stringify([
+              {
+                document: {
+                  name: `projects/proj/databases/db/documents/shops/${SHOP_ID}/storefrontCatalog/prod_json_1`,
+                  fields: {
+                    ownerUid: { stringValue: SHOP_ID },
+                    productId: { stringValue: 'prod_json_1' },
+                    name: { stringValue: 'JSON Verified Item' },
+                    salePrice: { integerValue: '250' },
+                    currentStock: { integerValue: '10' },
+                    unit: { stringValue: 'Pack' },
+                    isActive: { booleanValue: true },
+                  },
+                },
+              },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      })
+    );
+
+    const catalogRes = await fetch(`${started.serverUrl}/api/catalog`);
+    expect(catalogRes.status).toBe(200);
+    expect(catalogRes.headers.get('content-type')).toMatch(/application\/json/i);
+    const catalogJson = await catalogRes.json();
+    expect(catalogJson.shopId).toBe(SHOP_ID);
+    expect(catalogJson.items).toHaveLength(1);
+    expect(catalogJson.items[0].name).toBe('JSON Verified Item');
+
+    // Non-API routes still hit SPA HTML fallback as expected
+    const spaRes = await fetch(`${started.serverUrl}/some-client-route`);
+    expect(spaRes.status).toBe(200);
+    expect(spaRes.headers.get('content-type')).toMatch(/text\/html/i);
+  });
+
+  it('treats identical carts with reordered items as the same idempotency fingerprint across cache and ALREADY_EXISTS recovery while rejecting genuine changes', async () => {
+    const started = await startTestServer();
+    server = started.server;
+
+    const committedDocs = new Map<string, Record<string, any>>();
+    let commitCount = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = String(input);
+        if (urlStr.startsWith(started.serverUrl)) {
+          return originalFetch(input, init);
+        }
+        if (urlStr.includes('/storefrontCatalog/item_alpha')) {
+          return createCatalogDocResponse('item_alpha', { salePrice: 300, currentStock: 20, unit: 'Pack' });
+        }
+        if (urlStr.includes('/storefrontCatalog/item_beta')) {
+          return createCatalogDocResponse('item_beta', { salePrice: 450, currentStock: 20, unit: 'Bottle' });
+        }
+        if (urlStr.includes('/storefront/meta')) {
+          return createMetaDocResponse(200, 5000);
+        }
+        if (urlStr.includes('/websiteOrders/')) {
+          const docPath = urlStr.split('/websiteOrders/')[1]?.split('?')[0] || '';
+          const matchKey = Array.from(committedDocs.keys()).find((k) =>
+            k.endsWith(`/websiteOrders/${docPath}`)
+          );
+          if (!matchKey) {
+            return new Response('Not Found', { status: 404 });
+          }
+          return new Response(
+            JSON.stringify({ fields: committedDocs.get(matchKey) }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (urlStr.includes(':commit')) {
+          const parsed = JSON.parse(String(init?.body || '{}'));
+          const orderDocName = String(parsed.writes[0].update.name);
+          if (committedDocs.has(orderDocName)) {
+            return new Response(JSON.stringify({ error: { status: 'ALREADY_EXISTS' } }), { status: 409 });
+          }
+          commitCount++;
+          for (const write of parsed.writes) {
+            committedDocs.set(String(write.update.name), write.update.fields);
+          }
+          return new Response(JSON.stringify({ writeResults: [] }), { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      })
+    );
+
+    const idempotencyKey = `idem_reordered_${Date.now()}`;
+    const customer = {
+      name: 'Nadia Hussain',
+      phone: '03005556677',
+      address: 'Gulshan-e-Iqbal, Karachi',
+      notes: 'Call on arrival',
+    };
+    const itemsOrderAB = [
+      { productId: 'item_alpha', unitName: 'Pack', quantity: 2 },
+      { productId: 'item_beta', unitName: 'Bottle', quantity: 1 },
+    ];
+    const itemsOrderBA = [
+      { productId: 'item_beta', unitName: 'Bottle', quantity: 1 },
+      { productId: 'item_alpha', unitName: 'Pack', quantity: 2 },
+    ];
+
+    // 1. Submit cart in order [A, B]
+    const res1 = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shopId: SHOP_ID, idempotencyKey, customer, items: itemsOrderAB }),
+    });
+    expect(res1.status).toBe(200);
+    const body1 = await res1.json();
+    expect(commitCount).toBe(1);
+
+    // 2. Retry same logical cart in reordered [B, A] while cache is warm -> 200 with same order
+    const res2 = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shopId: SHOP_ID, idempotencyKey, customer, items: itemsOrderBA }),
+    });
+    expect(res2.status).toBe(200);
+    expect(await res2.json()).toEqual(body1);
+    expect(commitCount).toBe(1);
+
+    // 3. Simulate server restart, retry in reordered [B, A] -> ALREADY_EXISTS recovery succeeds with 200
+    resetIdempotencyCacheForTesting();
+    resetRateLimitsForTesting();
+    const res3 = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shopId: SHOP_ID, idempotencyKey, customer, items: itemsOrderBA }),
+    });
+    expect(res3.status).toBe(200);
+    expect(await res3.json()).toEqual(body1);
+    expect(commitCount).toBe(1);
+
+    // 4. Genuine change in customer or cart with same idempotencyKey -> 409 Conflict
+    resetRateLimitsForTesting();
+    const resDiffCustomer = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        shopId: SHOP_ID,
+        idempotencyKey,
+        customer: { ...customer, notes: 'Updated note' },
+        items: itemsOrderBA,
+      }),
+    });
+    expect(resDiffCustomer.status).toBe(409);
+
+    const resDiffQty = await fetch(`${started.serverUrl}/api/checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        shopId: SHOP_ID,
+        idempotencyKey,
+        customer,
+        items: [
+          { productId: 'item_beta', unitName: 'Bottle', quantity: 2 },
+          { productId: 'item_alpha', unitName: 'Pack', quantity: 2 },
+        ],
+      }),
+    });
+    expect(resDiffQty.status).toBe(409);
+    expect(commitCount).toBe(1);
   });
 });

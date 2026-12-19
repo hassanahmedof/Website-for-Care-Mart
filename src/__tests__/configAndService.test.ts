@@ -7,11 +7,13 @@ import {
   subscribeStorefrontCatalog,
   fetchStorefrontCatalogSnapshot,
   submitCheckoutOrder,
+  computeCheckoutPayloadSignature,
   resetCheckoutIdempotencyForTesting,
   getCurrentMetaShopId,
   getCurrentCatalogShopId,
   setOnSnapshotForTesting,
 } from '../lib/storefrontService';
+import { buildCanonicalCheckoutPayload } from '../lib/checkoutFingerprint';
 import { getSafePublicConfig } from '../lib/firebase';
 
 describe('Storefront Configuration & Isolation Safety', () => {
@@ -317,6 +319,98 @@ describe('Storefront Configuration & Isolation Safety', () => {
       await expect(fetchStorefrontCatalogSnapshot()).rejects.toThrow('Service down');
     } finally {
       global.fetch = originalFetch;
+    }
+  });
+
+  it('produces identical signatures and reuses idempotencyKey for reordered carts while differentiating changed customer/cart fields', async () => {
+    resetCheckoutIdempotencyForTesting();
+
+    const itemA = {
+      productId: 'p_alpha',
+      productName: 'Alpha',
+      category: 'Cat',
+      brand: 'Brand',
+      unitName: 'Pack',
+      conversionFactor: 1,
+      unitPrice: 250,
+      quantity: 2,
+      baseQuantity: 2,
+      maxAvailableBase: 10,
+      image: '',
+    };
+    const itemB = {
+      productId: 'p_beta',
+      productName: 'Beta',
+      category: 'Cat',
+      brand: 'Brand',
+      unitName: 'Bottle',
+      conversionFactor: 1,
+      unitPrice: 400,
+      quantity: 1,
+      baseQuantity: 1,
+      maxAvailableBase: 10,
+      image: '',
+    };
+
+    const customer = {
+      name: '  Sana Tariq ',
+      phone: '03001234567',
+      address: 'Street 4, Karachi',
+      notes: 'Ring bell',
+    };
+
+    const sigAB = computeCheckoutPayloadSignature('shop_xyz', [itemA, itemB], customer, 150);
+    const sigBA = computeCheckoutPayloadSignature('shop_xyz', [itemB, itemA], customer, 150);
+    expect(sigAB).toBe(sigBA);
+
+    // Canonical helper matches regardless of item order or surrounding whitespace
+    const canon1 = buildCanonicalCheckoutPayload({
+      shopId: 'shop_xyz',
+      customer,
+      items: [itemA, itemB],
+    });
+    const canon2 = buildCanonicalCheckoutPayload({
+      shopId: 'shop_xyz',
+      customer: { ...customer, name: 'Sana Tariq', notes: ' Ring bell ' },
+      items: [{ ...itemB, unitName: ' Bottle ' }, itemA],
+    });
+    expect(canon1).toEqual(canon2);
+
+    // Genuine differences must change the canonical payload and signature
+    expect(
+      computeCheckoutPayloadSignature('shop_xyz', [itemA, itemB], { ...customer, notes: 'Leave at door' }, 150)
+    ).not.toBe(sigAB);
+    expect(
+      computeCheckoutPayloadSignature('shop_xyz', [itemA, { ...itemB, unitName: 'Box' }], customer, 150)
+    ).not.toBe(sigAB);
+    expect(
+      computeCheckoutPayloadSignature('shop_xyz', [itemA, { ...itemB, quantity: 2 }], customer, 150)
+    ).not.toBe(sigAB);
+
+    // Verify submitCheckoutOrder reuses the exact same idempotencyKey when retrying with reordered cart
+    const capturedKeys: string[] = [];
+    const originalFetch = global.fetch;
+    global.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      capturedKeys.push(body.idempotencyKey);
+      return new Response(JSON.stringify({ error: 'Temporary error' }), { status: 503 });
+    });
+
+    try {
+      await expect(submitCheckoutOrder('shop_xyz', [itemA, itemB], customer, 150)).rejects.toThrow();
+      await expect(submitCheckoutOrder('shop_xyz', [itemB, itemA], customer, 150)).rejects.toThrow();
+      expect(capturedKeys).toHaveLength(2);
+      expect(capturedKeys[1]).toBe(capturedKeys[0]);
+
+      // Changing quantity generates a new key
+      await expect(
+        submitCheckoutOrder('shop_xyz', [itemA, { ...itemB, quantity: 3 }], customer, 150)
+      ).rejects.toThrow();
+      expect(capturedKeys).toHaveLength(3);
+      expect(capturedKeys[2]).not.toBe(capturedKeys[0]);
+    } finally {
+      global.fetch = originalFetch;
+      resetCheckoutIdempotencyForTesting();
     }
   });
 });
