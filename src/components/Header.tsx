@@ -1,6 +1,7 @@
-import React from 'react';
-import { ShoppingBag, Search, Phone, Store } from 'lucide-react';
+import React, { useState } from 'react';
+import { ShoppingBag, Search, Phone, X, ShieldCheck } from 'lucide-react';
 import type { StorefrontMeta } from '../types/storefront';
+import { computeStorefrontDeliverySummary } from './CheckoutModal';
 
 interface HeaderProps {
   meta: StorefrontMeta | null;
@@ -17,87 +18,143 @@ export const Header: React.FC<HeaderProps> = ({
   cartCount,
   onOpenCart,
 }) => {
+  const [logoFailed, setLogoFailed] = useState(false);
+
+  const { deliveryFeeSetting, freeThreshold } = computeStorefrontDeliverySummary(0, meta);
+  const deliveryMessage =
+    deliveryFeeSetting === 0
+      ? 'Free delivery on all orders'
+      : freeThreshold !== undefined
+      ? `Free delivery over Rs. ${freeThreshold.toLocaleString()}`
+      : `Delivery Rs. ${deliveryFeeSetting.toLocaleString()}`;
+
+  const brandName = meta?.shopName || 'Hifazat Kids & Hygiene Care';
+
   return (
-    <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 shadow-xs">
-      {/* Top Announcement Bar */}
-      <div className="bg-emerald-900 text-emerald-50 text-xs py-1.5 px-4 font-medium flex items-center justify-between">
-        <div className="flex items-center gap-4 overflow-hidden text-ellipsis whitespace-nowrap">
-          <span className="flex items-center gap-1">
-            <Store className="w-3.5 h-3.5 text-emerald-400" />
-            {meta?.shopName || 'CareMart Superstore & Pharmacy'}
-          </span>
+    <header className="sticky top-0 z-30 bg-white border-b border-[#EFE7E2]">
+      {/* Slim single-line Warm Charcoal announcement bar */}
+      <div className="bg-[#43423E] text-white text-[11px] sm:text-xs">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-8 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2 min-w-0 truncate font-medium">
+            <span className="truncate">Cash on Delivery available</span>
+            <span aria-hidden="true" className="text-[#F4A881] shrink-0">·</span>
+            <span className="truncate text-[#FCECE5]">{deliveryMessage}</span>
+          </div>
           {meta?.phone && (
-            <span className="hidden sm:flex items-center gap-1">
-              <Phone className="w-3.5 h-3.5 text-emerald-400" />
-              {meta.phone}
-            </span>
+            <a
+              href={`tel:${meta.phone.replace(/\s+/g, '')}`}
+              className="hidden sm:inline-flex items-center gap-1.5 text-white hover:text-[#FCECE5] transition-colors whitespace-nowrap shrink-0 font-medium"
+            >
+              <Phone className="w-3.5 h-3.5 text-[#F4A881]" />
+              <span className="tabular-nums">{meta.phone}</span>
+            </a>
           )}
         </div>
-        <div className="flex items-center gap-3 text-emerald-200">
-          <span className="bg-emerald-800 text-emerald-100 px-2 py-0.5 rounded-full text-[11px] font-semibold">
-            Cash on Delivery Available
-          </span>
-        </div>
       </div>
 
-      {/* Main Navigation Bar */}
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+      {/* Main Navigation Row */}
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4 sm:gap-8">
         {/* Brand Logo */}
-        <div className="flex items-center gap-2.5 cursor-pointer" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}>
-          <div className="w-10 h-10 rounded-xl bg-emerald-600 flex items-center justify-center text-white font-bold text-xl shadow-md shadow-emerald-600/20">
-            CM
-          </div>
-          <div>
-            <span className="font-bold text-lg text-slate-900 tracking-tight block leading-none">
-              {meta?.shopName || 'CareMart'}
+        <button
+          type="button"
+          onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+          className="flex items-center shrink-0 cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-2 rounded-lg"
+          aria-label={brandName}
+        >
+          {!logoFailed ? (
+            <img
+              src="/hifazat-logo.svg"
+              alt="Hifazat Kids & Hygiene Care"
+              width={186}
+              height={38}
+              decoding="async"
+              onError={() => setLogoFailed(true)}
+              className="h-9 sm:h-[38px] w-auto object-contain block"
+            />
+          ) : (
+            <span className="flex items-center gap-2 whitespace-nowrap">
+              <span className="w-9 h-9 rounded-xl bg-[#FCECE5] border border-[#F46353]/40 flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-5 h-5 text-[#F46353]" />
+              </span>
+              <span className="font-display font-bold text-lg tracking-tight text-[#43423E]">
+                {brandName}
+              </span>
             </span>
-            <span className="text-xs text-slate-500 font-medium">Online Storefront</span>
-          </div>
-        </div>
+          )}
+        </button>
 
-        {/* Search Bar */}
+        {/* Desktop Search Bar */}
         <div className="flex-1 max-w-xl hidden md:block">
           <div className="relative">
-            <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+            <Search
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#6B6862] pointer-events-none"
+              aria-hidden="true"
+            />
             <input
-              type="text"
+              type="search"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Search diapers, wipes, personal care, drinks..."
-              className="w-full bg-slate-100/80 border border-slate-200 rounded-xl pl-10 pr-4 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:bg-white focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20 transition-all"
+              placeholder="Search diapers, wipes, baby care, hygiene..."
+              aria-label="Search products"
+              className="w-full min-h-[42px] bg-[#FFF7F4] border border-[#EFE7E2] rounded-xl pl-10 pr-10 py-2 text-sm text-[#43423E] placeholder:text-[#6B6862] focus:outline-hidden focus:bg-white focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => onSearchChange('')}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-[#6B6862] hover:text-[#43423E] hover:bg-[#FCECE5] transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Bag / Cart Trigger */}
-        <div className="flex items-center gap-3">
-          <button
-            onClick={onOpenCart}
-            className="relative flex items-center gap-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-medium px-4 py-2.5 rounded-xl shadow-sm shadow-emerald-600/20 transition-all active:scale-95"
-            aria-label="Shopping Bag"
+        {/* Cart / Bag Trigger */}
+        <button
+          type="button"
+          onClick={onOpenCart}
+          className="relative flex items-center justify-center gap-2 min-h-[42px] bg-[#C93B2C] hover:bg-[#B03022] active:bg-[#99261A] text-white font-semibold px-4 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-2"
+          aria-label={`View shopping bag (${cartCount} items)`}
+        >
+          <ShoppingBag className="w-[18px] h-[18px] shrink-0" />
+          <span className="hidden sm:inline text-sm">Bag</span>
+          <span
+            className={`inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full text-[11px] font-bold tabular-nums ${
+              cartCount > 0 ? 'bg-white text-[#C93B2C]' : 'bg-white/20 text-white'
+            }`}
           >
-            <ShoppingBag className="w-5 h-5" />
-            <span className="hidden sm:inline text-sm">Bag</span>
-            {cartCount > 0 && (
-              <span className="absolute -top-1.5 -right-1.5 bg-amber-500 text-white text-xs font-bold w-5 h-5 rounded-full flex items-center justify-center shadow-xs animate-pulse">
-                {cartCount}
-              </span>
-            )}
-          </button>
-        </div>
+            {cartCount}
+          </span>
+        </button>
       </div>
 
-      {/* Mobile Search Bar */}
-      <div className="px-4 pb-3 md:hidden">
+      {/* Compact Mobile Search Bar */}
+      <div className="px-4 pb-2.5 md:hidden">
         <div className="relative">
-          <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+          <Search
+            className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-[#6B6862] pointer-events-none"
+            aria-hidden="true"
+          />
           <input
-            type="text"
+            type="search"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search products..."
-            className="w-full bg-slate-100 border border-slate-200 rounded-xl pl-10 pr-4 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-hidden focus:bg-white focus:border-emerald-600 focus:ring-2 focus:ring-emerald-600/20"
+            placeholder="Search baby care, diapers, wipes..."
+            aria-label="Search products"
+            className="w-full min-h-[42px] bg-[#FFF7F4] border border-[#EFE7E2] rounded-xl pl-10 pr-10 py-2 text-sm text-[#43423E] placeholder:text-[#6B6862] focus:outline-hidden focus:bg-white focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => onSearchChange('')}
+              aria-label="Clear search"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-[#6B6862] hover:text-[#43423E] hover:bg-[#FCECE5] transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </div>
     </header>

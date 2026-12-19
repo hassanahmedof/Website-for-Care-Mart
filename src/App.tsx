@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { Loader2, Store, AlertTriangle, WifiOff, RefreshCw } from 'lucide-react';
+import { Loader2, AlertTriangle, WifiOff, RefreshCw, Phone, MapPin, ShieldCheck, ShoppingBag } from 'lucide-react';
 import {
   discoverShopId,
   fetchStorefrontCatalogSnapshot,
@@ -27,8 +27,8 @@ export default function App() {
     typeof navigator !== 'undefined' ? !navigator.onLine : false
   );
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [refreshWarning, setRefreshWarning] = useState<string | null>(null);
+  const [footerLogoFailed, setFooterLogoFailed] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
@@ -123,7 +123,6 @@ export default function App() {
       setMeta(snapshot.meta);
       setCatalog(snapshot.items);
       const syncedTimestamp = snapshot.fetchedAt || new Date().toISOString();
-      setLastSyncedAt(syncedTimestamp);
       lastSyncedAtRef.current = syncedTimestamp;
       if (snapshot.staleReason === 'quota-exceeded') {
         quotaCooldownUntilRef.current = Date.now() + 5 * 60_000;
@@ -152,7 +151,7 @@ export default function App() {
         setRefreshWarning(
           isQuotaError
             ? 'Daily database read quota reached — showing previously loaded prices and stock.'
-            : 'Showing previously loaded prices and stock. Tap Refresh to sync.'
+            : 'Showing previously loaded prices and stock.'
         );
       }
     } finally {
@@ -440,14 +439,21 @@ export default function App() {
   };
 
   const totalCartCount = cartItems.reduce((sum, i) => sum + i.quantity, 0);
+  const totalCartSubtotal = cartItems.reduce((sum, i) => sum + i.quantity * i.unitPrice, 0);
+  const showMobileStickyCart =
+    cartItems.length > 0 && !isCartOpen && !isCheckoutOpen && !confirmedOrder;
 
   if (isLoading) {
     return (
-      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4">
-        <div className="bg-white rounded-3xl shadow-sm border border-slate-200 p-8 max-w-sm w-full text-center space-y-4">
-          <Loader2 className="w-10 h-10 animate-spin text-emerald-600 mx-auto" />
-          <h2 className="text-lg font-bold text-slate-900">Loading CareMart Storefront...</h2>
-          <p className="text-xs text-slate-500">Connecting to live catalog and store metadata.</p>
+      <div className="min-h-screen bg-[#FFFCFA] flex flex-col items-center justify-center p-4">
+        <div className="bg-white rounded-3xl border border-[#EFE7E2] p-8 max-w-sm w-full text-center space-y-4">
+          <Loader2 className="w-9 h-9 animate-spin text-[#F46353] mx-auto" />
+          <h2 className="font-display text-lg font-bold text-[#43423E]">
+            Loading Hifazat Store
+          </h2>
+          <p className="text-xs text-[#6B6862]">
+            Preparing our family &amp; baby care catalog.
+          </p>
         </div>
       </div>
     );
@@ -455,14 +461,15 @@ export default function App() {
 
   if (initError) {
     return (
-      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4">
-        <div className="bg-white rounded-3xl shadow-sm border border-slate-200 p-8 max-w-md w-full text-center space-y-4">
-          <div className="w-12 h-12 bg-rose-100 text-rose-600 rounded-2xl flex items-center justify-center mx-auto">
+      <div className="min-h-screen bg-[#FFFCFA] flex flex-col items-center justify-center p-4">
+        <div className="bg-white rounded-3xl border border-[#EFE7E2] p-8 max-w-md w-full text-center space-y-4">
+          <div className="w-12 h-12 bg-[#FCECE5] text-[#C93B2C] rounded-2xl flex items-center justify-center mx-auto">
             <AlertTriangle className="w-6 h-6" />
           </div>
-          <h2 className="text-xl font-bold text-slate-900">Connection Error</h2>
-          <p className="text-slate-600 text-sm leading-relaxed">{initError}</p>
+          <h2 className="font-display text-xl font-bold text-[#43423E]">Unable to load store</h2>
+          <p className="text-[#6B6862] text-sm leading-relaxed">{initError}</p>
           <button
+            type="button"
             onClick={() => {
               if (shopId) {
                 setInitError(null);
@@ -472,9 +479,10 @@ export default function App() {
                 window.location.reload();
               }
             }}
-            className="bg-slate-900 hover:bg-slate-800 text-white font-medium px-5 py-2.5 rounded-xl text-sm transition-colors cursor-pointer"
+            className="inline-flex items-center justify-center gap-2 min-h-[44px] bg-[#C93B2C] hover:bg-[#B03022] active:bg-[#99261A] text-white font-semibold px-6 py-2.5 rounded-xl text-sm transition-colors cursor-pointer"
           >
-            Retry Connection
+            <RefreshCw className="w-4 h-4" />
+            <span>Retry Connection</span>
           </button>
         </div>
       </div>
@@ -482,17 +490,39 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col selection:bg-emerald-600 selection:text-white">
+    <div className="min-h-screen bg-[#FFFCFA] text-[#43423E] flex flex-col selection:bg-[#FCECE5] selection:text-[#C93B2C]">
       {isOffline && (
-        <div className="bg-slate-900 text-white text-xs font-medium py-2 px-4 text-center flex items-center justify-center gap-2">
-          <WifiOff className="w-4 h-4 text-amber-400" />
-          <span>Offline mode active: Viewing cached catalog. Internet connection required to place orders.</span>
+        <div className="bg-[#43423E] text-white text-xs font-medium py-2 px-4">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-center gap-2 text-center">
+            <WifiOff className="w-4 h-4 text-[#F4A881] shrink-0" />
+            <span>Offline mode: viewing cached catalog. Connect to place orders.</span>
+            <button
+              type="button"
+              onClick={() => void loadCatalogSnapshot({ background: true })}
+              disabled={isRefreshing}
+              className="underline font-semibold text-[#FCECE5] hover:text-white cursor-pointer disabled:opacity-50"
+            >
+              Retry
+            </button>
+          </div>
         </div>
       )}
 
       {refreshWarning && !isOffline && (
-        <div className="bg-emerald-50 text-emerald-800 text-xs py-1 px-4 text-center border-b border-emerald-100">
-          {refreshWarning}
+        <div className="bg-[#FFF7F4] text-[#43423E] text-xs py-2 px-4 border-b border-[#EFE7E2]">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-center gap-2 text-center">
+            <AlertTriangle className="w-3.5 h-3.5 text-[#F46353] shrink-0" />
+            <span>{refreshWarning}</span>
+            <button
+              type="button"
+              onClick={() => void loadCatalogSnapshot({ background: true })}
+              disabled={isRefreshing}
+              className="inline-flex items-center gap-1 font-semibold text-[#C93B2C] hover:text-[#B03022] cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3 h-3 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>Retry</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -505,48 +535,113 @@ export default function App() {
       />
 
       {stockAlertMessage && (
-        <div className="bg-amber-500 text-white text-xs font-semibold py-2 px-4 text-center flex items-center justify-center gap-2 shadow-xs">
-          <AlertTriangle className="w-4 h-4" />
+        <div className="bg-[#FEF3C7] border-b border-[#F59E0B]/30 text-[#8A4B08] text-xs font-semibold py-2 px-4 text-center flex items-center justify-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>{stockAlertMessage}</span>
         </div>
       )}
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        <div className="flex items-center justify-between text-xs text-slate-500 mb-4">
-          <span>
-            {lastSyncedAt
-              ? `Catalog updated at ${new Date(lastSyncedAt).toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}`
-              : 'Live catalog'}
-          </span>
-          <button
-            type="button"
-            onClick={() => void loadCatalogSnapshot({ background: true })}
-            disabled={isRefreshing || isOffline}
-            className="inline-flex items-center gap-1.5 text-emerald-700 hover:text-emerald-800 disabled:opacity-50 font-medium transition-colors cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-            <span>{isRefreshing ? 'Refreshing...' : 'Refresh catalog'}</span>
-          </button>
-        </div>
-
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-7">
         <ProductGrid
           products={catalog}
+          meta={meta}
           searchQuery={searchQuery}
+          onClearSearch={() => setSearchQuery('')}
           onAddToCart={handleAddToCart}
         />
       </main>
 
-      <footer className="bg-white border-t border-slate-200 mt-16 py-8 px-4 sm:px-6 lg:px-8 text-center text-xs text-slate-500 space-y-2">
-        <div className="flex items-center justify-center gap-2 font-semibold text-slate-800 text-sm">
-          <Store className="w-4 h-4 text-emerald-600" />
-          <span>{meta?.shopName || 'CareMart Superstore & Pharmacy'}</span>
+      <footer
+        className={`bg-white border-t border-[#EFE7E2] mt-12 pt-10 px-4 sm:px-6 lg:px-8 ${
+          showMobileStickyCart ? 'pb-28 md:pb-10' : 'pb-10'
+        }`}
+      >
+        <div className="max-w-7xl mx-auto flex flex-col md:flex-row md:items-start md:justify-between gap-8">
+          <div className="space-y-3 max-w-sm">
+            {!footerLogoFailed ? (
+              <img
+                src="/hifazat-logo.svg"
+                alt="Hifazat Kids & Hygiene Care"
+                width={176}
+                height={36}
+                loading="lazy"
+                decoding="async"
+                onError={() => setFooterLogoFailed(true)}
+                className="h-9 w-auto object-contain block"
+              />
+            ) : (
+              <span className="font-display font-bold text-lg text-[#43423E] block">
+                {meta?.shopName || 'Hifazat Kids & Hygiene Care'}
+              </span>
+            )}
+            <p className="text-xs sm:text-sm text-[#6B6862] leading-relaxed">
+              Trusted family, baby care, and hygiene essentials delivered with Cash on Delivery.
+            </p>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-6 sm:gap-10 text-xs sm:text-sm text-[#6B6862]">
+            {(meta?.phone || meta?.address) && (
+              <div className="space-y-2">
+                <h3 className="font-display font-bold text-[#43423E] text-xs uppercase tracking-wider">
+                  Store Contact
+                </h3>
+                {meta?.phone && (
+                  <a
+                    href={`tel:${meta.phone.replace(/\s+/g, '')}`}
+                    className="flex items-center gap-2 hover:text-[#C93B2C] transition-colors tabular-nums"
+                  >
+                    <Phone className="w-4 h-4 text-[#F46353] shrink-0" />
+                    <span>{meta.phone}</span>
+                  </a>
+                )}
+                {meta?.address && (
+                  <p className="flex items-start gap-2">
+                    <MapPin className="w-4 h-4 text-[#F46353] shrink-0 mt-0.5" />
+                    <span>{meta.address}</span>
+                  </p>
+                )}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <h3 className="font-display font-bold text-[#43423E] text-xs uppercase tracking-wider">
+                Order Assurance
+              </h3>
+              <p className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#F46353] shrink-0" />
+                <span>100% Authentic · Cash on Delivery</span>
+              </p>
+            </div>
+          </div>
         </div>
-        <p>{meta?.address || 'Pakistan'} • Cash on Delivery Online Storefront</p>
-        <p className="text-slate-400 pt-2">© {new Date().getFullYear()} CareMart. All rights reserved.</p>
+
+        <div className="max-w-7xl mx-auto mt-8 pt-6 border-t border-[#EFE7E2] flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[#6B6862]">
+          <p>© {new Date().getFullYear()} {meta?.shopName || 'Hifazat Kids & Hygiene Care'}. All rights reserved.</p>
+          <p>Cash on Delivery Online Storefront</p>
+        </div>
       </footer>
+
+      {/* Mobile CRO Sticky Cart Bar */}
+      {showMobileStickyCart && (
+        <div className="fixed inset-x-0 bottom-0 z-40 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 md:hidden pointer-events-none">
+          <button
+            type="button"
+            onClick={() => setIsCartOpen(true)}
+            className="pointer-events-auto w-full min-h-[52px] bg-[#43423E] hover:bg-[#2E2D2A] text-white rounded-full px-3 py-2 flex items-center justify-between gap-3 shadow-xl cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-2"
+            aria-label={`View cart: ${totalCartCount} items, Rs. ${totalCartSubtotal.toLocaleString()}`}
+          >
+            <span className="flex items-center gap-2.5 pl-1.5 min-w-0 text-sm font-medium">
+              <ShoppingBag className="w-4 h-4 text-[#F4A881] shrink-0" />
+              <span className="truncate tabular-nums">
+                {totalCartCount} {totalCartCount === 1 ? 'item' : 'items'} · Rs. {totalCartSubtotal.toLocaleString()}
+              </span>
+            </span>
+            <span className="bg-[#C93B2C] text-white text-xs font-bold px-4 py-2 rounded-full whitespace-nowrap shrink-0">
+              View Cart
+            </span>
+          </button>
+        </div>
+      )}
 
       {/* Cart Drawer */}
       <CartDrawer

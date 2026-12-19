@@ -1,11 +1,20 @@
 import React, { useState, useMemo } from 'react';
-import { Filter, Search, Sparkles } from 'lucide-react';
-import type { StorefrontCatalogItem } from '../types/storefront';
+import {
+  Search,
+  ShieldCheck,
+  Banknote,
+  Truck,
+  Phone,
+  SlidersHorizontal,
+} from 'lucide-react';
+import type { StorefrontCatalogItem, StorefrontMeta } from '../types/storefront';
 import { ProductCard } from './ProductCard';
 
 interface ProductGridProps {
   products: StorefrontCatalogItem[];
+  meta?: StorefrontMeta | null;
   searchQuery: string;
+  onClearSearch?: () => void;
   onAddToCart: (
     product: StorefrontCatalogItem,
     selectedUnit: string,
@@ -19,7 +28,9 @@ const PAGE_SIZE = 12;
 
 export const ProductGrid: React.FC<ProductGridProps> = ({
   products,
+  meta,
   searchQuery,
+  onClearSearch,
   onAddToCart,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
@@ -66,117 +77,179 @@ export const ProductGrid: React.FC<ProductGridProps> = ({
   }, [filteredProducts, visibleCount]);
 
   const hasMore = visibleCount < filteredProducts.length;
+  const hasActiveFilters =
+    selectedCategory !== 'All' || selectedBrand !== 'All' || searchQuery.trim().length > 0;
+
+  const handleResetFilters = () => {
+    setSelectedCategory('All');
+    setSelectedBrand('All');
+    setVisibleCount(PAGE_SIZE);
+    if (onClearSearch) {
+      onClearSearch();
+    }
+  };
 
   return (
-    <div className="space-y-6">
-      {/* Hero Banner */}
-      <div className="relative rounded-3xl bg-gradient-to-r from-emerald-900 via-emerald-800 to-teal-900 text-white p-6 sm:p-10 overflow-hidden shadow-lg">
-        <div className="absolute right-0 top-0 w-96 h-96 bg-emerald-600/20 rounded-full blur-3xl pointer-events-none" />
-        <div className="relative z-10 max-w-2xl space-y-3">
-          <div className="inline-flex items-center gap-2 bg-emerald-700/60 text-emerald-200 text-xs font-semibold px-3 py-1 rounded-full backdrop-blur-xs">
-            <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-            <span>Neighborhood Pharmacy & Superstore</span>
+    <div className="space-y-5 sm:space-y-6">
+      {/* Slim Trust Strip — compact above-the-fold CRO bar keeping products immediately visible */}
+      <section
+        aria-label="Store assurances"
+        className="bg-[#FFF7F4] border border-[#EFE7E2] rounded-2xl px-4 py-3 sm:px-6 sm:py-3.5"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2.5">
+          <div className="min-w-0">
+            <h1 className="font-display text-base sm:text-xl font-bold text-[#43423E] tracking-tight leading-snug">
+              Gentle Care &amp; Hygiene Essentials for Your Family
+            </h1>
           </div>
-          <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight">
-            Quality Care & Daily Essentials Delivered to Your Door
-          </h1>
-          <p className="text-emerald-100 text-sm sm:text-base font-normal leading-relaxed">
-            Order online with Cash on Delivery. Genuine products, honest stock, and prompt confirmation by CareMart.
-          </p>
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs font-medium text-[#43423E]">
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <ShieldCheck className="w-4 h-4 text-[#F46353] shrink-0" />
+              <span>100% Authentic</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <Banknote className="w-4 h-4 text-[#F46353] shrink-0" />
+              <span>Cash on Delivery</span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <Truck className="w-4 h-4 text-[#F46353] shrink-0" />
+              <span>Fast Delivery</span>
+            </span>
+            {meta?.phone && (
+              <a
+                href={`tel:${meta.phone.replace(/\s+/g, '')}`}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap hover:text-[#C93B2C] transition-colors"
+              >
+                <Phone className="w-4 h-4 text-[#F46353] shrink-0" />
+                <span className="tabular-nums">{meta.phone}</span>
+              </a>
+            )}
+          </div>
         </div>
-      </div>
+      </section>
 
       {/* Filter Tabs & Category Bar */}
       <div className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-            <span>Product Catalog</span>
-            <span className="text-xs font-semibold bg-emerald-100 text-emerald-800 px-2.5 py-0.5 rounded-full">
-              {filteredProducts.length} items
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex items-baseline gap-2.5 min-w-0">
+            <h2 className="font-display text-lg sm:text-xl font-bold text-[#43423E] tracking-tight whitespace-nowrap">
+              {selectedCategory === 'All' ? 'Shop All' : selectedCategory}
+            </h2>
+            <span className="text-xs sm:text-sm text-[#6B6862] tabular-nums whitespace-nowrap">
+              {filteredProducts.length} {filteredProducts.length === 1 ? 'item' : 'items'}
+              {searchQuery.trim() ? ` matching “${searchQuery.trim()}”` : ''}
             </span>
-          </h2>
-        </div>
+          </div>
 
-        {/* Categories Horizontal Scroll */}
-        <div className="flex gap-2 overflow-x-auto pb-2 no-scrollbar">
-          {categories.map((cat) => (
+          {hasActiveFilters && (
             <button
-              key={cat}
-              onClick={() => {
-                setSelectedCategory(cat);
-                setVisibleCount(PAGE_SIZE);
-              }}
-              className={`text-sm px-4 py-2 rounded-xl font-semibold whitespace-nowrap transition-all ${
-                selectedCategory === cat
-                  ? 'bg-slate-900 text-white shadow-sm'
-                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
-              }`}
+              type="button"
+              onClick={handleResetFilters}
+              className="text-xs font-semibold text-[#C93B2C] hover:text-[#B03022] whitespace-nowrap shrink-0 cursor-pointer focus:outline-hidden focus-visible:underline"
             >
-              {cat}
+              Reset filters
             </button>
-          ))}
+          )}
         </div>
 
-        {/* Brands Filter (if multiple brands) */}
-        {brands.length > 2 && (
-          <div className="flex items-center gap-2 overflow-x-auto pb-1 text-xs">
-            <span className="text-slate-500 font-medium flex items-center gap-1 whitespace-nowrap">
-              <Filter className="w-3.5 h-3.5" /> Brands:
-            </span>
-            {brands.map((b) => (
+        {/* Horizontal Scrollable Category Filter Chips */}
+        <div
+          className="flex gap-2 overflow-x-auto pb-1 no-scrollbar -mx-4 px-4 sm:mx-0 sm:px-0"
+          role="tablist"
+          aria-label="Product categories"
+        >
+          {categories.map((cat) => {
+            const isActive = selectedCategory === cat;
+            return (
               <button
-                key={b}
+                key={cat}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
                 onClick={() => {
-                  setSelectedBrand(b);
+                  setSelectedCategory(cat);
                   setVisibleCount(PAGE_SIZE);
                 }}
-                className={`px-3 py-1 rounded-lg font-medium whitespace-nowrap transition-colors ${
-                  selectedBrand === b
-                    ? 'bg-emerald-700 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                className={`min-h-[40px] text-sm px-4 py-2 rounded-full font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-1 ${
+                  isActive
+                    ? 'bg-[#43423E] text-white border border-[#43423E]'
+                    : 'bg-white text-[#43423E] border border-[#EFE7E2] hover:bg-[#FFF7F4] hover:border-[#F46353]/50'
                 }`}
               >
-                {b}
+                {cat}
               </button>
-            ))}
+            );
+          })}
+        </div>
+
+        {/* Optional Brand Filter Strip */}
+        {brands.length > 2 && (
+          <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar -mx-4 px-4 sm:mx-0 sm:px-0">
+            <span className="text-xs text-[#6B6862] font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[#F46353]" /> Brand:
+            </span>
+            {brands.map((b) => {
+              const isActive = selectedBrand === b;
+              return (
+                <button
+                  key={b}
+                  type="button"
+                  onClick={() => {
+                    setSelectedBrand(b);
+                    setVisibleCount(PAGE_SIZE);
+                  }}
+                  className={`min-h-[34px] text-xs px-3 py-1 rounded-full font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] ${
+                    isActive
+                      ? 'bg-[#FCECE5] text-[#C93B2C] border border-[#C93B2C]/40 font-semibold'
+                      : 'bg-white text-[#6B6862] border border-[#EFE7E2] hover:text-[#43423E] hover:border-[#DFD2CA]'
+                  }`}
+                >
+                  {b}
+                </button>
+              );
+            })}
           </div>
         )}
       </div>
 
       {/* Product Grid */}
       {displayedProducts.length > 0 ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
-          {displayedProducts.map((p) => (
-            <ProductCard key={p.id} product={p} onAddToCart={onAddToCart} />
+        <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5 sm:gap-5 lg:gap-6">
+          {displayedProducts.map((p, idx) => (
+            <ProductCard
+              key={p.id}
+              product={p}
+              isAboveFold={idx < 4}
+              onAddToCart={onAddToCart}
+            />
           ))}
         </div>
       ) : (
-        <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center max-w-lg mx-auto space-y-4">
-          <div className="w-16 h-16 bg-emerald-50 text-emerald-600 rounded-2xl flex items-center justify-center mx-auto text-2xl font-bold">
-            <Search className="w-8 h-8" />
+        <div className="bg-white rounded-2xl border border-[#EFE7E2] p-10 sm:p-12 text-center max-w-lg mx-auto space-y-4">
+          <div className="w-14 h-14 bg-[#FCECE5] text-[#F46353] rounded-2xl flex items-center justify-center mx-auto">
+            <Search className="w-7 h-7" />
           </div>
-          <h3 className="text-lg font-bold text-slate-900">No products found</h3>
-          <p className="text-slate-500 text-sm">
-            We couldn't find any items matching your search or filters. Try browsing all categories or resetting your search.
+          <h3 className="font-display text-lg font-bold text-[#43423E]">No matching products</h3>
+          <p className="text-[#6B6862] text-sm leading-relaxed">
+            Try clearing your search or choosing another category to browse available items.
           </p>
           <button
-            onClick={() => {
-              setSelectedCategory('All');
-              setSelectedBrand('All');
-            }}
-            className="inline-flex items-center justify-center bg-slate-900 hover:bg-slate-800 text-white font-medium px-5 py-2.5 rounded-xl text-sm transition-colors"
+            type="button"
+            onClick={handleResetFilters}
+            className="inline-flex items-center justify-center min-h-[42px] bg-[#C93B2C] hover:bg-[#B03022] active:bg-[#99261A] text-white font-semibold px-5 py-2.5 rounded-xl text-sm transition-colors cursor-pointer"
           >
-            View All Products
+            Reset &amp; View All Products
           </button>
         </div>
       )}
 
       {/* Load More Button */}
       {hasMore && (
-        <div className="text-center pt-4">
+        <div className="text-center pt-2">
           <button
+            type="button"
             onClick={() => setVisibleCount((c) => c + PAGE_SIZE * 2)}
-            className="bg-white hover:bg-slate-50 text-slate-800 font-semibold px-6 py-3 rounded-2xl border border-slate-200 shadow-xs transition-colors"
+            className="min-h-[44px] bg-white hover:bg-[#FFF7F4] text-[#43423E] font-semibold px-6 py-2.5 rounded-xl border border-[#EFE7E2] hover:border-[#F46353]/50 text-sm transition-colors cursor-pointer tabular-nums"
           >
             Load More Products ({filteredProducts.length - visibleCount} remaining)
           </button>
