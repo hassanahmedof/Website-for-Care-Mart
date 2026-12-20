@@ -9,6 +9,9 @@ import App, {
   buildCatalogProductMap,
 } from '../App';
 import { ProductDetailModal } from '../components/ProductDetailModal';
+import { ProductGrid } from '../components/ProductGrid';
+import { ProductCard } from '../components/ProductCard';
+import { Header } from '../components/Header';
 import * as storefrontService from '../lib/storefrontService';
 
 describe('Cart Management & Real-time Stock Clamping', () => {
@@ -587,4 +590,289 @@ describe('ProductDetailModal Added Feedback Validation', () => {
     expect(onAdd).not.toHaveBeenCalled();
   });
 });
+
+describe('Searchable Filters, Mobile Scroll Lock, Circular Cart & Cross-Unit Stock Protection', () => {
+  const filterCatalog: StorefrontCatalogItem[] = [
+    {
+      id: 'p_pamper_1',
+      ownerUid: 'shop_1',
+      productId: 'p_pamper_1',
+      name: 'Baby Diapers Medium',
+      category: 'Baby Care',
+      brand: 'Pampers',
+      salePrice: 1200,
+      currentStock: 4,
+      unit: 'Pack',
+      baseUnit: 'Pack',
+      packagingUnits: [
+        {
+          unitName: 'Carton',
+          conversionQty: 4,
+          allowSale: true,
+          salePrice: 4600,
+        },
+      ],
+      image: '',
+      isActive: true,
+    },
+    {
+      id: 'p_hug_1',
+      ownerUid: 'shop_1',
+      productId: 'p_hug_1',
+      name: 'Soft Wipes',
+      category: 'Baby Care',
+      brand: 'Huggies',
+      salePrice: 300,
+      currentStock: 5,
+      unit: 'Pouch',
+      baseUnit: 'Pouch',
+      packagingUnits: [],
+      image: '',
+      isActive: true,
+    },
+    {
+      id: 'p_det_1',
+      ownerUid: 'shop_1',
+      productId: 'p_det_1',
+      name: 'Antiseptic Liquid',
+      category: 'Hygiene',
+      brand: 'Dettol',
+      salePrice: 550,
+      currentStock: 6,
+      unit: 'Bottle',
+      baseUnit: 'Bottle',
+      packagingUnits: [],
+      image: '',
+      isActive: true,
+    },
+    {
+      id: 'p_saf_1',
+      ownerUid: 'shop_1',
+      productId: 'p_saf_1',
+      name: 'Antibacterial Soap',
+      category: 'Hygiene',
+      brand: 'Safeguard',
+      salePrice: 180,
+      currentStock: 8,
+      unit: 'Bar',
+      baseUnit: 'Bar',
+      packagingUnits: [],
+      image: '',
+      isActive: true,
+    },
+  ];
+
+  beforeEach(() => {
+    localStorage.clear();
+    vi.restoreAllMocks();
+    document.body.style.overflow = '';
+    document.body.style.overscrollBehaviorY = '';
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    document.body.style.overflow = '';
+    document.body.style.overscrollBehaviorY = '';
+    vi.restoreAllMocks();
+  });
+
+  it('supports searching/selecting categories and brands, resetting invalid brand on category change, and clearing filters', () => {
+    render(
+      createElement(ProductGrid, {
+        products: filterCatalog,
+        searchQuery: '',
+        onAddToCart: vi.fn().mockReturnValue(true),
+      })
+    );
+
+    // Initially all 4 items visible
+    expect(screen.getByText('4 items')).toBeTruthy();
+
+    // Open brand filter, search "Pam", select Pampers
+    fireEvent.click(screen.getByRole('button', { name: /Filter by Brand/i }));
+    const brandSearch = screen.getByPlaceholderText('Search brands...');
+    fireEvent.change(brandSearch, { target: { value: 'Pam' } });
+    expect(screen.queryByRole('option', { name: /Dettol/i })).toBeNull();
+    fireEvent.click(screen.getByRole('option', { name: /Pampers/i }));
+    expect(screen.getByText('1 item')).toBeTruthy();
+    expect(screen.getByText('Brand: Pampers')).toBeTruthy();
+
+    // Search unknown brand shows empty state and clear button works
+    fireEvent.click(screen.getByRole('button', { name: /Filter by Brand/i }));
+    fireEvent.change(screen.getByPlaceholderText('Search brands...'), {
+      target: { value: 'NonExistentBrand' },
+    });
+    expect(screen.getByText('No matching brands')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /^Clear search$/i }));
+    expect(screen.getByRole('option', { name: /Pampers/i })).toBeTruthy();
+    fireEvent.keyDown(screen.getByPlaceholderText('Search brands...'), { key: 'Escape' });
+
+    // Switch category to Hygiene -> Pampers is unavailable, so brand resets to All
+    fireEvent.click(screen.getByRole('button', { name: /Filter by Category/i }));
+    fireEvent.change(screen.getByPlaceholderText('Search categories...'), {
+      target: { value: 'Hyg' },
+    });
+    fireEvent.click(screen.getByRole('option', { name: /Hygiene/i }));
+    expect(screen.queryByText('Brand: Pampers')).toBeNull();
+    expect(screen.getByText('2 items')).toBeTruthy();
+
+    // Clear all filters restores full catalog count
+    fireEvent.click(screen.getByRole('button', { name: /Clear filters/i }));
+    expect(screen.getByText('4 items')).toBeTruthy();
+  });
+
+  it('locks body scroll on mobile when search suggestions open and restores it when closed', () => {
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('max-width: 767px'),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+
+    render(
+      createElement(Header, {
+        meta: null,
+        catalog: filterCatalog,
+        searchQuery: '',
+        onSearchChange: vi.fn(),
+        cartCount: 0,
+        onOpenCart: vi.fn(),
+        onOpenOrderTracker: vi.fn(),
+      })
+    );
+
+    const searchInputs = screen.getAllByRole('textbox', { name: /Search products/i });
+    const mobileInput = searchInputs[searchInputs.length - 1];
+
+    fireEvent.focus(mobileInput);
+    expect(document.body.style.overflow).toBe('hidden');
+    expect(document.body.style.overscrollBehaviorY).toBe('contain');
+
+    fireEvent.keyDown(mobileInput, { key: 'Escape' });
+    expect(document.body.style.overflow).toBe('');
+    expect(document.body.style.overscrollBehaviorY).toBe('');
+  });
+
+  it('shows Added on ProductCard only when onAddToCart returns true and disables as Max in Bag when stock is exhausted', () => {
+    const onRejected = vi.fn().mockReturnValue(false);
+    const { rerender } = render(
+      createElement(ProductCard, {
+        product: filterCatalog[0],
+        existingBaseInCart: 0,
+        onAddToCart: onRejected,
+      })
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /^Add$/i }));
+    expect(onRejected).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: /^Added$/i })).toBeNull();
+
+    // 1 Pack already in cart -> switching to Carton (4 base) leaves 3 < 4 -> Max in Bag!
+    rerender(
+      createElement(ProductCard, {
+        product: filterCatalog[0],
+        existingBaseInCart: 1,
+        onAddToCart: vi.fn().mockReturnValue(true),
+      })
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Carton' }));
+    const maxBtn = screen.getByRole('button', { name: /Max in Bag/i }) as HTMLButtonElement;
+    expect(maxBtn.disabled).toBe(true);
+
+    // Removing the item restores availability
+    rerender(
+      createElement(ProductCard, {
+        product: filterCatalog[0],
+        existingBaseInCart: 0,
+        onAddToCart: vi.fn().mockReturnValue(true),
+      })
+    );
+    const addBtn = screen.getByRole('button', { name: /^Add$/i }) as HTMLButtonElement;
+    expect(addBtn.disabled).toBe(false);
+  });
+
+  it('prevents cross-unit overselling and renders circular mobile cart button in full App flow', async () => {
+    const shopId = 'shop_cross_unit';
+    vi.spyOn(window, 'alert').mockImplementation(() => {});
+    vi.spyOn(storefrontService, 'discoverShopId').mockResolvedValue(shopId);
+    vi.spyOn(storefrontService, 'fetchStorefrontCatalogSnapshot').mockResolvedValue({
+      shopId,
+      meta: {
+        ownerUid: shopId,
+        shopName: 'Hifazat',
+        phone: '0300',
+        address: 'Karachi',
+        currency: 'PKR',
+        deliveryFee: 150,
+      },
+      items: [filterCatalog[0]], // stock 4, Pack (1) and Carton (4)
+      fetchedAt: '2026-12-20T00:00:00.000Z',
+    });
+
+    render(createElement(App));
+
+    await waitFor(() => {
+      expect(screen.getByText('Baby Diapers Medium')).toBeTruthy();
+    });
+
+    // Add 1 Pack (base 1 of 4)
+    fireEvent.click(screen.getByRole('button', { name: /^Add$/i }));
+    expect(screen.getByRole('button', { name: /View cart: 1 item/i })).toBeTruthy();
+
+    // Circular floating cart button exists (compact rounded-full w-14 h-14)
+    const floatingCartBtn = screen.getByRole('button', { name: /View cart: 1 item/i });
+    expect(floatingCartBtn.className).toContain('rounded-full');
+    expect(floatingCartBtn.className).toContain('w-14');
+
+    // Switch to Carton (needs 4 base, only 3 remain) -> disabled Max in Bag
+    fireEvent.click(screen.getByRole('button', { name: 'Carton' }));
+    expect((screen.getByRole('button', { name: /Max in Bag/i }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Switch back to Pack and add remaining 3 packs (1 + 1 + 1 = 4 total)
+    fireEvent.click(screen.getByRole('button', { name: 'Pack' }));
+    fireEvent.click(screen.getByRole('button', { name: /Add|Added/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Add|Added/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Add|Added/i }));
+
+    // All 4 base units are now in the cart -> disabled Max in Bag
+    expect((screen.getByRole('button', { name: /Max in Bag/i }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole('button', { name: /View cart: 4 items/i })).toBeTruthy();
+
+    // Open CartDrawer, decrease by 1 -> Add becomes available again
+    fireEvent.click(floatingCartBtn);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /^Your Bag$/i })).toBeTruthy();
+    });
+    const decButtons = screen.getAllByRole('button', { name: /Decrease quantity/i });
+    fireEvent.click(decButtons[decButtons.length - 1]);
+    fireEvent.click(screen.getByRole('button', { name: /Close bag/i }));
+
+    await waitFor(() => {
+      expect((screen.getByRole('button', { name: /^Add$/i }) as HTMLButtonElement).disabled).toBe(false);
+    });
+  });
+});
+
 

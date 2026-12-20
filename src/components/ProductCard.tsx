@@ -31,23 +31,24 @@ export function buildProductUnitsList(product: StorefrontCatalogItem): ProductUn
 interface ProductCardProps {
   product: StorefrontCatalogItem;
   isAboveFold?: boolean;
+  existingBaseInCart?: number;
   onAddToCart: (
     product: StorefrontCatalogItem,
     selectedUnit: string,
     conversionFactor: number,
     unitPrice: number,
     qty: number
-  ) => void;
+  ) => boolean;
   onSelectProduct?: (product: StorefrontCatalogItem) => void;
 }
 
 const ProductCardComponent: React.FC<ProductCardProps> = ({
   product,
   isAboveFold = false,
+  existingBaseInCart = 0,
   onAddToCart,
   onSelectProduct,
 }) => {
-
   const unitsList = useMemo(() => buildProductUnitsList(product), [product]);
 
   const [selectedUnitIdx, setSelectedUnitIdx] = useState(0);
@@ -55,6 +56,14 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
   const [addedAnim, setAddedAnim] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
   const addedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isAddingRef = useRef(false);
+
+  const clearAddedTimer = () => {
+    if (addedTimerRef.current) {
+      clearTimeout(addedTimerRef.current);
+      addedTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     setImgFailed(false);
@@ -62,36 +71,64 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
 
   useEffect(() => {
     return () => {
-      if (addedTimerRef.current) {
-        clearTimeout(addedTimerRef.current);
-      }
+      clearAddedTimer();
     };
   }, []);
 
-  const activeUnit = unitsList[selectedUnitIdx] || unitsList[0];
+  const safeUnitIdx = unitsList[selectedUnitIdx] ? selectedUnitIdx : 0;
+  const activeUnit = unitsList[safeUnitIdx];
   const currentStock = Number(product.currentStock) || 0;
   const isOutOfStock = currentStock <= 0;
   const isLowStock = !isOutOfStock && currentStock <= 5;
 
-  const maxAllowedUnits = Math.floor(currentStock / activeUnit.conversionQty);
-  const effectiveMax = Math.max(0, maxAllowedUnits);
+  const safeExistingBase = Math.max(0, Number(existingBaseInCart) || 0);
+  const remainingBaseStock = Math.max(0, currentStock - safeExistingBase);
+  const maxByTotalStock = Math.max(0, Math.floor(currentStock / activeUnit.conversionQty));
+  const effectiveMax = Math.max(
+    0,
+    Math.min(maxByTotalStock, Math.floor(remainingBaseStock / activeUnit.conversionQty))
+  );
+  const isMaxInBag = !isOutOfStock && maxByTotalStock > 0 && effectiveMax <= 0;
+  const isUnavailableToAdd = !product.isActive || isOutOfStock || effectiveMax <= 0;
+  const clampedQuantity =
+    effectiveMax > 0 ? Math.min(Math.max(1, quantity), effectiveMax) : 0;
+
+  useEffect(() => {
+    if (isMaxInBag || isOutOfStock) {
+      clearAddedTimer();
+      setAddedAnim(false);
+    }
+  }, [isMaxInBag, isOutOfStock]);
 
   const handleAdd = () => {
-    if (isOutOfStock || effectiveMax <= 0) return;
-    const qtyToAdd = Math.min(Math.max(1, quantity), effectiveMax);
-    onAddToCart(
-      product,
-      activeUnit.unitName,
-      activeUnit.conversionQty,
-      activeUnit.salePrice,
-      qtyToAdd
-    );
-    setAddedAnim(true);
-    if (addedTimerRef.current) clearTimeout(addedTimerRef.current);
-    addedTimerRef.current = setTimeout(() => {
+    if (isAddingRef.current || isUnavailableToAdd || clampedQuantity <= 0) {
+      clearAddedTimer();
       setAddedAnim(false);
-      addedTimerRef.current = null;
-    }, 1200);
+      return;
+    }
+    isAddingRef.current = true;
+    try {
+      const accepted = onAddToCart(
+        product,
+        activeUnit.unitName,
+        activeUnit.conversionQty,
+        activeUnit.salePrice,
+        clampedQuantity
+      );
+      clearAddedTimer();
+      if (accepted === true) {
+        setQuantity(1);
+        setAddedAnim(true);
+        addedTimerRef.current = setTimeout(() => {
+          setAddedAnim(false);
+          addedTimerRef.current = null;
+        }, 1200);
+      } else {
+        setAddedAnim(false);
+      }
+    } finally {
+      isAddingRef.current = false;
+    }
   };
 
   const metaParts = [product.brand, product.category].filter(Boolean);
@@ -203,14 +240,17 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
           {unitsList.length > 1 && (
             <div className="flex gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
               {unitsList.map((u, idx) => {
-                const isSelected = selectedUnitIdx === idx;
+                const isSelected = safeUnitIdx === idx;
                 return (
                   <button
                     key={u.unitName}
                     type="button"
+                    aria-pressed={isSelected}
                     onClick={() => {
                       setSelectedUnitIdx(idx);
                       setQuantity(1);
+                      clearAddedTimer();
+                      setAddedAnim(false);
                     }}
                     className={`min-h-[30px] text-[11px] sm:text-xs px-2.5 py-1 rounded-full font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] ${
                       isSelected
@@ -231,20 +271,28 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
               <div className="flex items-center justify-between border border-[#EFE7E2] rounded-xl bg-[#FFF7F4] overflow-hidden shrink-0">
                 <button
                   type="button"
-                  onClick={() => setQuantity((q) => Math.max(1, q - 1))}
-                  disabled={quantity <= 1}
+                  onClick={() => {
+                    setQuantity((q) => Math.max(1, q - 1));
+                    clearAddedTimer();
+                    setAddedAnim(false);
+                  }}
+                  disabled={clampedQuantity <= 1}
                   aria-label="Decrease quantity"
                   className="w-9 h-[42px] flex items-center justify-center text-[#43423E] hover:bg-[#FCECE5] disabled:opacity-35 transition-colors cursor-pointer"
                 >
                   <Minus className="w-3.5 h-3.5" />
                 </button>
                 <span className="w-7 text-center text-xs sm:text-sm font-bold text-[#43423E] tabular-nums">
-                  {quantity}
+                  {clampedQuantity}
                 </span>
                 <button
                   type="button"
-                  onClick={() => setQuantity((q) => Math.min(effectiveMax, q + 1))}
-                  disabled={quantity >= effectiveMax}
+                  onClick={() => {
+                    setQuantity((q) => Math.min(effectiveMax, Math.max(1, q) + 1));
+                    clearAddedTimer();
+                    setAddedAnim(false);
+                  }}
+                  disabled={clampedQuantity >= effectiveMax}
                   aria-label="Increase quantity"
                   className="w-9 h-[42px] flex items-center justify-center text-[#43423E] hover:bg-[#FCECE5] disabled:opacity-35 transition-colors cursor-pointer"
                 >
@@ -256,17 +304,19 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
             <button
               type="button"
               onClick={handleAdd}
-              disabled={isOutOfStock || effectiveMax <= 0}
+              disabled={isUnavailableToAdd}
               className={`w-full flex-1 flex items-center justify-center gap-1.5 min-h-[42px] px-3 rounded-xl font-semibold text-sm transition-colors whitespace-nowrap ${
-                isOutOfStock || effectiveMax <= 0
+                isUnavailableToAdd
                   ? 'bg-[#EFE7E2] text-[#6B6862] cursor-not-allowed'
                   : addedAnim
                   ? 'bg-[#1E7E4E] text-white cursor-pointer'
                   : 'bg-[#C93B2C] hover:bg-[#B03022] active:bg-[#99261A] text-white cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-1'
               }`}
             >
-              {isOutOfStock || effectiveMax <= 0 ? (
+              {isOutOfStock || maxByTotalStock <= 0 ? (
                 <span>Sold Out</span>
+              ) : isMaxInBag ? (
+                <span>Max in Bag</span>
               ) : addedAnim ? (
                 <>
                   <Check className="w-4 h-4 stroke-[2.5]" />

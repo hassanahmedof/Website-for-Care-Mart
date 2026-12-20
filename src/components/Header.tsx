@@ -43,8 +43,11 @@ export const Header: React.FC<HeaderProps> = ({
   const [logoFailed, setLogoFailed] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const [dropdownMaxHeight, setDropdownMaxHeight] = useState<number | null>(null);
   const desktopContainerRef = useRef<HTMLDivElement>(null);
   const mobileContainerRef = useRef<HTMLDivElement>(null);
+  const optionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const bodyScrollLockRef = useRef<{ overflow: string; overscrollBehaviorY: string } | null>(null);
 
   const deferredQuery = useDeferredValue(searchQuery);
 
@@ -169,7 +172,79 @@ export const Header: React.FC<HeaderProps> = ({
     return [...brandCategoryItems, ...productItems].slice(0, 6);
   }, [catalog, deferredQuery]);
 
+  const showPopularCategories = searchQuery.trim().length === 0 && popularCategories.length > 0;
+  const isDropdownVisible = isFocused && (suggestions.length > 0 || showPopularCategories);
+
+  const restoreBodyScroll = () => {
+    if (!bodyScrollLockRef.current) return;
+    document.body.style.overflow = bodyScrollLockRef.current.overflow;
+    document.body.style.overscrollBehaviorY = bodyScrollLockRef.current.overscrollBehaviorY;
+    bodyScrollLockRef.current = null;
+  };
+
+  useEffect(() => {
+    if (!isDropdownVisible) {
+      setDropdownMaxHeight(null);
+      restoreBodyScroll();
+      return;
+    }
+
+    const isMobileViewport = () =>
+      typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches;
+
+    const updateDropdownLayout = () => {
+      if (typeof window === 'undefined') return;
+      const mobile = isMobileViewport();
+      const activeContainer = mobile ? mobileContainerRef.current : desktopContainerRef.current;
+      if (activeContainer) {
+        const rect = activeContainer.getBoundingClientRect();
+        const vv = window.visualViewport;
+        const viewportBottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+        const available = Math.floor(viewportBottom - rect.bottom - 12);
+        const cap = mobile ? 360 : 320;
+        setDropdownMaxHeight(Math.max(140, Math.min(cap, available)));
+      }
+
+      if (mobile && !bodyScrollLockRef.current) {
+        bodyScrollLockRef.current = {
+          overflow: document.body.style.overflow,
+          overscrollBehaviorY: document.body.style.overscrollBehaviorY,
+        };
+        document.body.style.overflow = 'hidden';
+        document.body.style.overscrollBehaviorY = 'contain';
+      } else if (!mobile && bodyScrollLockRef.current) {
+        restoreBodyScroll();
+      }
+    };
+
+    updateDropdownLayout();
+    window.addEventListener('resize', updateDropdownLayout);
+    window.visualViewport?.addEventListener('resize', updateDropdownLayout);
+    window.visualViewport?.addEventListener('scroll', updateDropdownLayout);
+
+    return () => {
+      window.removeEventListener('resize', updateDropdownLayout);
+      window.visualViewport?.removeEventListener('resize', updateDropdownLayout);
+      window.visualViewport?.removeEventListener('scroll', updateDropdownLayout);
+      restoreBodyScroll();
+    };
+  }, [isDropdownVisible]);
+
+  useEffect(() => {
+    setHighlightedIndex(-1);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    if (isDropdownVisible && highlightedIndex >= 0) {
+      const mobile =
+        typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches;
+      const key = `${mobile ? 'mobile' : 'desktop'}-${highlightedIndex}`;
+      optionRefs.current[key]?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [isDropdownVisible, highlightedIndex]);
+
   const scrollToResults = () => {
+    restoreBodyScroll();
     (document.activeElement as HTMLElement | null)?.blur();
     requestAnimationFrame(() => {
       const resultsEl = document.getElementById('catalog-results');
@@ -230,16 +305,15 @@ export const Header: React.FC<HeaderProps> = ({
     }
   };
 
-  const renderDropdownContent = () => {
-    if (!isFocused) return null;
-    const showPopularCategories = searchQuery.trim().length === 0 && popularCategories.length > 0;
-    if (suggestions.length === 0 && !showPopularCategories) return null;
+  const renderDropdownContent = (variant: 'desktop' | 'mobile') => {
+    if (!isDropdownVisible) return null;
 
     return (
       <div
-        id="search-suggestions-listbox"
+        id={`search-suggestions-listbox-${variant}`}
         role="listbox"
-        className="absolute left-0 right-0 top-full mt-2 bg-white border border-[#EFE7E2] rounded-2xl shadow-xl overflow-hidden max-h-80 overflow-y-auto z-50 animate-in fade-in-50 duration-150"
+        style={dropdownMaxHeight ? { maxHeight: `${dropdownMaxHeight}px` } : undefined}
+        className="absolute left-0 right-0 top-full mt-2 bg-white border border-[#EFE7E2] rounded-2xl shadow-xl max-h-[min(22rem,calc(100dvh-13rem))] md:max-h-80 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y z-50 animate-in fade-in-50 duration-150"
       >
         {showPopularCategories && (
           <div className="p-3 bg-[#FFF7F4] border-b border-[#EFE7E2] space-y-2">
@@ -280,6 +354,9 @@ export const Header: React.FC<HeaderProps> = ({
               return (
                 <div
                   key={item.id}
+                  ref={(el) => {
+                    optionRefs.current[`${variant}-${idx}`] = el;
+                  }}
                   role="option"
                   aria-selected={isSelected}
                   onClick={() => handleSelectSuggestion(item)}
@@ -408,8 +485,8 @@ export const Header: React.FC<HeaderProps> = ({
               onKeyDown={handleKeyDown}
               placeholder="Search diapers, wipes, baby care, hygiene..."
               aria-label="Search products"
-              aria-expanded={isFocused}
-              aria-controls="search-suggestions-listbox"
+              aria-expanded={isDropdownVisible}
+              aria-controls="search-suggestions-listbox-desktop"
               className="w-full min-h-[42px] bg-[#FFF7F4] border border-[#EFE7E2] rounded-xl pl-10 pr-10 py-2 text-sm text-[#43423E] placeholder:text-[#6B6862] focus:outline-hidden focus:bg-white focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors"
             />
             {searchQuery && (
@@ -426,7 +503,7 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
             )}
           </div>
-          {renderDropdownContent()}
+          {renderDropdownContent('desktop')}
         </div>
 
         <div className="flex items-center gap-2">
@@ -475,8 +552,8 @@ export const Header: React.FC<HeaderProps> = ({
             onKeyDown={handleKeyDown}
             placeholder="Search baby care, diapers, wipes..."
             aria-label="Search products"
-            aria-expanded={isFocused}
-            aria-controls="search-suggestions-listbox"
+            aria-expanded={isDropdownVisible}
+            aria-controls="search-suggestions-listbox-mobile"
             className="w-full min-h-[42px] bg-[#FFF7F4] border border-[#EFE7E2] rounded-xl pl-10 pr-10 py-2 text-sm text-[#43423E] placeholder:text-[#6B6862] focus:outline-hidden focus:bg-white focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors"
           />
           {searchQuery && (
@@ -493,7 +570,7 @@ export const Header: React.FC<HeaderProps> = ({
             </button>
           )}
         </div>
-        {renderDropdownContent()}
+        {renderDropdownContent('mobile')}
       </div>
     </header>
   );

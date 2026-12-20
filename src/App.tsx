@@ -140,6 +140,28 @@ function computeCartAfterAdd(
 
   const baseQtyNeeded = qty * conversionFactor;
   const currentStock = Number(product.currentStock) || 0;
+
+  let existingBaseTotal = 0;
+  for (const item of prev) {
+    if (
+      item.productId === product.id ||
+      (product.productId && item.productId === product.productId)
+    ) {
+      existingBaseTotal += Number(item.baseQuantity) || 0;
+    }
+  }
+
+  const remainingBase = Math.max(0, currentStock - existingBaseTotal);
+  if (baseQtyNeeded > remainingBase) {
+    return {
+      accepted: false,
+      alertMessage:
+        existingBaseTotal > 0
+          ? `Cannot add more. Only ${currentStock} ${product.baseUnit || 'units'} available in stock (${existingBaseTotal} already in your bag).`
+          : `Insufficient stock. Only ${currentStock} available.`,
+    };
+  }
+
   const existingIdx = prev.findIndex(
     (i) => i.productId === product.id && i.unitName === unitName
   );
@@ -148,26 +170,14 @@ function computeCartAfterAdd(
     const cur = prev[existingIdx];
     const nextQty = cur.quantity + qty;
     const nextBase = nextQty * conversionFactor;
-    if (nextBase > currentStock) {
-      return {
-        accepted: false,
-        alertMessage: `Cannot add more. Only ${currentStock} ${product.baseUnit || 'units'} available in stock.`,
-      };
-    }
     const nextCart = [...prev];
     nextCart[existingIdx] = {
       ...cur,
       quantity: nextQty,
       baseQuantity: nextBase,
+      maxAvailableBase: currentStock,
     };
     return { accepted: true, nextCart };
-  }
-
-  if (baseQtyNeeded > currentStock) {
-    return {
-      accepted: false,
-      alertMessage: `Insufficient stock. Only ${currentStock} available.`,
-    };
   }
 
   return {
@@ -591,19 +601,25 @@ export default function App() {
     return latest;
   }, [selectedProduct, catalogProductMap]);
 
+  const cartBaseQtyByProductId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of cartItems) {
+      const prev = map.get(item.productId) || 0;
+      map.set(item.productId, prev + (Number(item.baseQuantity) || 0));
+    }
+    return map;
+  }, [cartItems]);
+
   const selectedProductCartBaseQty = useMemo(() => {
     if (!resolvedSelectedProduct) return 0;
-    let total = 0;
-    for (const item of cartItems) {
-      if (
-        item.productId === resolvedSelectedProduct.id ||
-        item.productId === resolvedSelectedProduct.productId
-      ) {
-        total += item.baseQuantity;
-      }
-    }
-    return total;
-  }, [cartItems, resolvedSelectedProduct]);
+    return (
+      (cartBaseQtyByProductId.get(resolvedSelectedProduct.id) || 0) +
+      (resolvedSelectedProduct.productId &&
+      resolvedSelectedProduct.productId !== resolvedSelectedProduct.id
+        ? cartBaseQtyByProductId.get(resolvedSelectedProduct.productId) || 0
+        : 0)
+    );
+  }, [cartBaseQtyByProductId, resolvedSelectedProduct]);
 
   const handleAddToCart = useCallback((
     product: StorefrontCatalogItem,
@@ -660,6 +676,19 @@ export default function App() {
   const handleUpdateQuantity = useCallback((productId: string, unitName: string, delta: number) => {
     if (!shopId) return;
     setCartItems((prev) => {
+      const targetProd = catalogProductMap.get(productId);
+      const canonicalId = targetProd?.productId || productId;
+      const docId = targetProd?.id || productId;
+      let totalOtherUnitsBase = 0;
+      if (delta > 0) {
+        for (const entry of prev) {
+          if (entry.productId === productId && entry.unitName === unitName) continue;
+          if (entry.productId === docId || entry.productId === canonicalId) {
+            totalOtherUnitsBase += Number(entry.baseQuantity) || 0;
+          }
+        }
+      }
+
       let didChange = false;
       const next = prev
         .map((item) => {
@@ -670,7 +699,7 @@ export default function App() {
               return null;
             }
             const nextBase = nextQty * item.conversionFactor;
-            if (nextBase > item.maxAvailableBase) {
+            if (delta > 0 && totalOtherUnitsBase + nextBase > item.maxAvailableBase) {
               alert('Cannot exceed available stock.');
               return item;
             }
@@ -696,7 +725,7 @@ export default function App() {
       }
       return next;
     });
-  }, [shopId]);
+  }, [shopId, catalogProductMap]);
 
   const handleRemoveItem = useCallback((productId: string, unitName: string) => {
     if (!shopId) return;
@@ -783,6 +812,7 @@ export default function App() {
     cartItems.length > 0 &&
     !isCartOpen &&
     !isCheckoutOpen &&
+    !isOrderTrackerOpen &&
     !confirmedOrder &&
     !selectedProduct;
 
@@ -892,6 +922,7 @@ export default function App() {
           products={catalog}
           meta={meta}
           searchQuery={searchQuery}
+          cartBaseQtyByProductId={cartBaseQtyByProductId}
           onClearSearch={handleClearSearch}
           onAddToCart={handleAddToCart}
           onSelectProduct={handleSelectProduct}
@@ -970,7 +1001,7 @@ export default function App() {
 
       <footer
         className={`bg-white border-t border-[#EFE7E2] mt-12 pt-10 px-4 sm:px-6 lg:px-8 ${
-          showMobileStickyCart ? 'pb-28 md:pb-10' : 'pb-10'
+          showMobileStickyCart ? 'pb-24 md:pb-10' : 'pb-10'
         }`}
       >
         <div className="max-w-7xl mx-auto flex flex-col md:flex-row md:items-start md:justify-between gap-8">
@@ -1047,21 +1078,16 @@ export default function App() {
       </footer>
 
       {showMobileStickyCart && (
-        <div className="fixed inset-x-0 bottom-0 z-40 px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pt-2 md:hidden pointer-events-none">
+        <div className="fixed right-4 bottom-[max(1rem,env(safe-area-inset-bottom))] z-40 md:hidden">
           <button
             type="button"
             onClick={handleOpenCart}
-            className="pointer-events-auto w-full min-h-[52px] bg-[#43423E] hover:bg-[#2E2D2A] text-white rounded-full px-3 py-2 flex items-center justify-between gap-3 shadow-md cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-2"
-            aria-label={`View cart: ${totalCartCount} items, Rs. ${totalCartSubtotal.toLocaleString()}`}
+            className="relative w-14 h-14 rounded-full bg-[#C93B2C] hover:bg-[#B03022] active:bg-[#99261A] text-white flex items-center justify-center shadow-lg shadow-[#43423E]/25 ring-1 ring-white/25 transition-transform active:scale-95 cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-2"
+            aria-label={`View cart: ${totalCartCount} ${totalCartCount === 1 ? 'item' : 'items'}, Rs. ${totalCartSubtotal.toLocaleString()}`}
           >
-            <span className="flex items-center gap-2.5 pl-1.5 min-w-0 text-sm font-medium">
-              <ShoppingBag className="w-4 h-4 text-[#F4A881] shrink-0" />
-              <span className="truncate tabular-nums">
-                {totalCartCount} {totalCartCount === 1 ? 'item' : 'items'} · Rs. {totalCartSubtotal.toLocaleString()}
-              </span>
-            </span>
-            <span className="bg-[#C93B2C] text-white text-xs font-bold px-4 py-2 rounded-full whitespace-nowrap shrink-0">
-              View Cart
+            <ShoppingBag className="w-6 h-6 shrink-0" aria-hidden="true" />
+            <span className="absolute -top-1 -right-1 min-w-[22px] h-[22px] px-1.5 rounded-full bg-[#43423E] text-white text-[11px] font-bold flex items-center justify-center tabular-nums ring-2 ring-white shadow-xs">
+              {totalCartCount > 99 ? '99+' : totalCartCount}
             </span>
           </button>
         </div>

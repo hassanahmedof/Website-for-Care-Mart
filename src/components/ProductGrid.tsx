@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useDeferredValue, useEffect, useCallback, memo } from 'react';
+import React, { useState, useMemo, useDeferredValue, useEffect, useCallback, useRef, memo } from 'react';
 import {
   Search,
   ShieldCheck,
@@ -9,6 +9,8 @@ import {
   ArrowUpDown,
   X,
   Tag,
+  ChevronDown,
+  Check,
 } from 'lucide-react';
 import type { StorefrontCatalogItem, StorefrontMeta } from '../types/storefront';
 import { ProductCard } from './ProductCard';
@@ -17,6 +19,7 @@ interface ProductGridProps {
   products: StorefrontCatalogItem[];
   meta?: StorefrontMeta | null;
   searchQuery: string;
+  cartBaseQtyByProductId?: Map<string, number>;
   onClearSearch?: () => void;
   onAddToCart: (
     product: StorefrontCatalogItem,
@@ -24,7 +27,7 @@ interface ProductGridProps {
     conversionFactor: number,
     unitPrice: number,
     qty: number
-  ) => void;
+  ) => boolean;
   onSelectProduct?: (product: StorefrontCatalogItem) => void;
 }
 
@@ -51,10 +54,343 @@ interface IndexedProduct {
   basePrice: number;
 }
 
+interface FilterOption {
+  value: string;
+  label: string;
+  count: number;
+}
+
+interface SearchableFilterSelectProps {
+  id: string;
+  label: string;
+  allLabel: string;
+  searchPlaceholder: string;
+  emptyMessage: string;
+  value: string;
+  options: FilterOption[];
+  icon: 'category' | 'brand';
+  onChange: (value: string) => void;
+}
+
+const SearchableFilterSelect: React.FC<SearchableFilterSelectProps> = ({
+  id,
+  label,
+  allLabel,
+  searchPlaceholder,
+  emptyMessage,
+  value,
+  options,
+  icon,
+  onChange,
+}) => {
+  const [isOpen, setIsOpen] = useState(false);
+  const [filterQuery, setFilterQuery] = useState('');
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
+  const [alignRight, setAlignRight] = useState(false);
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const listboxId = `${id}-listbox`;
+
+  const selectedOption = useMemo(() => {
+    const lower = value.toLowerCase();
+    return options.find((opt) => opt.value.toLowerCase() === lower) || options[0];
+  }, [options, value]);
+
+  const filteredOptions = useMemo(() => {
+    const normQ = normalizeSearchText(filterQuery);
+    if (!normQ) return options;
+    const tokens = normQ.split(' ');
+    return options.filter((opt) => {
+      const hay = normalizeSearchText(opt.label);
+      return tokens.every((tok) => hay.includes(tok));
+    });
+  }, [options, filterQuery]);
+
+  const isFiltered = value !== 'All';
+
+  const closePopover = useCallback((returnFocus = false) => {
+    setIsOpen(false);
+    setFilterQuery('');
+    if (returnFocus) {
+      triggerRef.current?.focus();
+    }
+  }, []);
+
+  const openPopover = useCallback(() => {
+    if (triggerRef.current && typeof window !== 'undefined') {
+      const rect = triggerRef.current.getBoundingClientRect();
+      const popoverWidth = Math.min(288, window.innerWidth - 32);
+      setAlignRight(rect.left + popoverWidth > window.innerWidth - 16);
+    }
+    const selectedIdx = options.findIndex(
+      (opt) => opt.value.toLowerCase() === value.toLowerCase()
+    );
+    setHighlightedIndex(selectedIdx >= 0 ? selectedIdx : 0);
+    setFilterQuery('');
+    setIsOpen(true);
+  }, [options, value]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+
+    searchInputRef.current?.focus({ preventScroll: true });
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (!containerRef.current?.contains(e.target as Node)) {
+        closePopover(false);
+      }
+    };
+
+    const handleResize = () => {
+      if (!triggerRef.current || typeof window === 'undefined') return;
+      const rect = triggerRef.current.getBoundingClientRect();
+      const popoverWidth = Math.min(288, window.innerWidth - 32);
+      setAlignRight(rect.left + popoverWidth > window.innerWidth - 16);
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [isOpen, closePopover]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    optionRefs.current[highlightedIndex]?.scrollIntoView?.({ block: 'nearest' });
+  }, [isOpen, highlightedIndex]);
+
+  useEffect(() => {
+    if (isOpen) {
+      setHighlightedIndex(0);
+    }
+  }, [filterQuery, isOpen]);
+
+  const handleSelectOption = (nextValue: string) => {
+    onChange(nextValue);
+    closePopover(true);
+  };
+
+  const handleTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (isOpen) {
+        closePopover(true);
+      } else {
+        openPopover();
+      }
+    }
+  };
+
+  const handlePanelKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closePopover(true);
+      return;
+    }
+
+    if (filteredOptions.length === 0) {
+      return;
+    }
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setHighlightedIndex((prev) => (prev < filteredOptions.length - 1 ? prev + 1 : 0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHighlightedIndex((prev) => (prev > 0 ? prev - 1 : filteredOptions.length - 1));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      setHighlightedIndex(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      setHighlightedIndex(filteredOptions.length - 1);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const chosen = filteredOptions[highlightedIndex] || filteredOptions[0];
+      if (chosen) {
+        handleSelectOption(chosen.value);
+      }
+    }
+  };
+
+  const triggerText = selectedOption?.value === 'All' ? allLabel : selectedOption?.label || allLabel;
+  const triggerCount = selectedOption?.count ?? 0;
+
+  return (
+    <div ref={containerRef} className="relative w-full sm:w-auto sm:min-w-[168px]">
+      <button
+        ref={triggerRef}
+        id={id}
+        type="button"
+        aria-label={label}
+        aria-haspopup="listbox"
+        aria-expanded={isOpen}
+        aria-controls={listboxId}
+        onClick={() => (isOpen ? closePopover(false) : openPopover())}
+        onKeyDown={handleTriggerKeyDown}
+        className={`w-full min-h-[42px] flex items-center justify-between gap-2 px-3 rounded-xl border text-xs font-semibold transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C]/30 focus-visible:border-[#C93B2C] ${
+          isFiltered
+            ? 'bg-[#FFF7F4] border-[#C93B2C]/45 text-[#43423E]'
+            : 'bg-white border-[#EFE7E2] hover:border-[#DFD2CA] text-[#43423E]'
+        }`}
+      >
+        <span className="flex items-center gap-2 min-w-0">
+          {icon === 'category' ? (
+            <Tag
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isFiltered ? 'text-[#C93B2C]' : 'text-[#F46353]'
+              }`}
+              aria-hidden="true"
+            />
+          ) : (
+            <SlidersHorizontal
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isFiltered ? 'text-[#C93B2C]' : 'text-[#6B6862]'
+              }`}
+              aria-hidden="true"
+            />
+          )}
+          <span className="truncate">{triggerText}</span>
+        </span>
+        <span className="flex items-center gap-1.5 shrink-0">
+          <span
+            className={`text-[11px] font-medium tabular-nums px-1.5 py-0.5 rounded-md ${
+              isFiltered ? 'bg-[#FCECE5] text-[#C93B2C]' : 'bg-[#FFF7F4] text-[#6B6862]'
+            }`}
+          >
+            {triggerCount}
+          </span>
+          <ChevronDown
+            className={`w-3.5 h-3.5 text-[#6B6862] transition-transform duration-150 ${
+              isOpen ? 'rotate-180 text-[#C93B2C]' : ''
+            }`}
+            aria-hidden="true"
+          />
+        </span>
+      </button>
+
+      {isOpen && (
+        <div
+          onKeyDown={handlePanelKeyDown}
+          className={`absolute top-full mt-2 z-40 w-[min(18rem,calc(100vw-2rem))] bg-white border border-[#EFE7E2] rounded-2xl shadow-xl overflow-hidden ${
+            alignRight ? 'right-0' : 'left-0'
+          }`}
+        >
+          <div className="p-2.5 bg-[#FFF7F4] border-b border-[#EFE7E2]">
+            <div className="relative">
+              <Search
+                className="w-3.5 h-3.5 text-[#6B6862] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                ref={searchInputRef}
+                type="text"
+                inputMode="search"
+                value={filterQuery}
+                onChange={(e) => setFilterQuery(e.target.value)}
+                placeholder={searchPlaceholder}
+                aria-label={searchPlaceholder}
+                aria-controls={listboxId}
+                className="w-full min-h-[38px] bg-white border border-[#EFE7E2] rounded-xl pl-8 pr-8 text-xs font-medium text-[#43423E] placeholder:text-[#6B6862] focus:outline-hidden focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20"
+              />
+              {filterQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFilterQuery('');
+                    searchInputRef.current?.focus({ preventScroll: true });
+                  }}
+                  aria-label="Clear filter search"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center rounded-lg text-[#6B6862] hover:text-[#43423E] hover:bg-[#FCECE5] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div
+            id={listboxId}
+            role="listbox"
+            aria-label={label}
+            className="max-h-60 overflow-y-auto overscroll-contain touch-pan-y p-1.5 space-y-0.5"
+          >
+            {filteredOptions.length > 0 ? (
+              filteredOptions.map((opt, idx) => {
+                const isSelected = opt.value.toLowerCase() === value.toLowerCase();
+                const isHighlighted = idx === highlightedIndex;
+                return (
+                  <button
+                    key={opt.value}
+                    ref={(el) => {
+                      optionRefs.current[idx] = el;
+                    }}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    onMouseEnter={() => setHighlightedIndex(idx)}
+                    onClick={() => handleSelectOption(opt.value)}
+                    className={`w-full min-h-[42px] px-3 py-2 rounded-xl flex items-center justify-between gap-2 text-left text-xs transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-[#FCECE5] text-[#C93B2C] font-semibold'
+                        : isHighlighted
+                        ? 'bg-[#FFF7F4] text-[#43423E] font-medium'
+                        : 'text-[#43423E] hover:bg-[#FFF7F4]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <Check
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          isSelected ? 'text-[#C93B2C] opacity-100' : 'opacity-0'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{opt.label}</span>
+                    </span>
+                    <span
+                      className={`text-[11px] tabular-nums shrink-0 ${
+                        isSelected ? 'text-[#C93B2C] font-semibold' : 'text-[#6B6862]'
+                      }`}
+                    >
+                      {opt.count}
+                    </span>
+                  </button>
+                );
+              })
+            ) : (
+              <div className="px-3 py-6 text-center space-y-2">
+                <p className="text-xs font-medium text-[#6B6862]">{emptyMessage}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFilterQuery('');
+                    searchInputRef.current?.focus({ preventScroll: true });
+                  }}
+                  className="text-xs font-semibold text-[#C93B2C] hover:text-[#B03022] underline cursor-pointer"
+                >
+                  Clear search
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 const ProductGridComponent: React.FC<ProductGridProps> = ({
   products,
   meta,
   searchQuery,
+  cartBaseQtyByProductId,
   onClearSearch,
   onAddToCart,
   onSelectProduct,
@@ -222,6 +558,26 @@ const ProductGridComponent: React.FC<ProductGridProps> = ({
   const hasActiveFilters =
     selectedCategory !== 'All' || selectedBrand !== 'All' || trimmedDisplayQuery.length > 0;
 
+  const categoryOptions = useMemo<FilterOption[]>(
+    () =>
+      categories.map((cat) => ({
+        value: cat,
+        label: cat === 'All' ? 'All Categories' : cat,
+        count: cat === 'All' ? indexedProducts.length : categoryCounts.get(cat) || 0,
+      })),
+    [categories, categoryCounts, indexedProducts.length]
+  );
+
+  const brandOptions = useMemo<FilterOption[]>(
+    () =>
+      brands.map((brand) => ({
+        value: brand,
+        label: brand === 'All' ? 'All Brands' : brand,
+        count: brand === 'All' ? categoryTotal : brandCounts.get(brand) || 0,
+      })),
+    [brands, brandCounts, categoryTotal]
+  );
+
   const handleResetFilters = useCallback(() => {
     setSelectedCategory('All');
     setSelectedBrand('All');
@@ -294,7 +650,7 @@ const ProductGridComponent: React.FC<ProductGridProps> = ({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <div className="flex items-baseline gap-2.5 min-w-0">
             <h2 className="font-display text-lg sm:text-xl font-bold text-[#43423E] tracking-tight whitespace-nowrap truncate">
               {selectedCategory === 'All' ? 'Shop All' : selectedCategory}
@@ -304,35 +660,40 @@ const ProductGridComponent: React.FC<ProductGridProps> = ({
             </span>
           </div>
 
-          {/* Brand & Sort Select Dropdowns Toolbar */}
-          <div className="flex flex-wrap items-center gap-2.5">
-            {/* Brand Dropdown */}
+          {/* Searchable Category, Searchable Brand & Sort Toolbar */}
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center gap-2 sm:gap-2.5">
+            <SearchableFilterSelect
+              id="category-filter"
+              label="Filter by Category"
+              allLabel="All Categories"
+              searchPlaceholder="Search categories..."
+              emptyMessage="No matching categories"
+              value={selectedCategory}
+              options={categoryOptions}
+              icon="category"
+              onChange={setSelectedCategory}
+            />
+
             {brands.length > 2 && (
-              <div className="relative min-w-[130px]">
-                <label htmlFor="brand-select" className="sr-only">
-                  Filter by Brand
-                </label>
-                <select
-                  id="brand-select"
-                  value={selectedBrand}
-                  onChange={(e) => setSelectedBrand(e.target.value)}
-                  className="w-full min-h-[40px] bg-white border border-[#EFE7E2] hover:border-[#DFD2CA] rounded-xl px-3 pr-8 text-xs font-semibold text-[#43423E] focus:outline-hidden focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors cursor-pointer appearance-none truncate"
-                >
-                  <option value="All">All Brands ({categoryTotal})</option>
-                  {brands
-                    .filter((b) => b !== 'All')
-                    .map((b) => (
-                      <option key={b} value={b}>
-                        {b} ({brandCounts.get(b) || 0})
-                      </option>
-                    ))}
-                </select>
-                <SlidersHorizontal className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#6B6862] pointer-events-none" />
-              </div>
+              <SearchableFilterSelect
+                id="brand-filter"
+                label="Filter by Brand"
+                allLabel="All Brands"
+                searchPlaceholder="Search brands..."
+                emptyMessage="No matching brands"
+                value={selectedBrand}
+                options={brandOptions}
+                icon="brand"
+                onChange={setSelectedBrand}
+              />
             )}
 
             {/* Sort Dropdown */}
-            <div className="relative min-w-[150px]">
+            <div
+              className={`relative sm:w-auto sm:min-w-[162px] ${
+                brands.length > 2 ? 'col-span-2 sm:col-span-1' : ''
+              }`}
+            >
               <label htmlFor="sort-select" className="sr-only">
                 Sort products
               </label>
@@ -340,7 +701,7 @@ const ProductGridComponent: React.FC<ProductGridProps> = ({
                 id="sort-select"
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value as SortOption)}
-                className="w-full min-h-[40px] bg-white border border-[#EFE7E2] hover:border-[#DFD2CA] rounded-xl px-3 pr-8 text-xs font-semibold text-[#43423E] focus:outline-hidden focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors cursor-pointer appearance-none truncate"
+                className="w-full min-h-[42px] bg-white border border-[#EFE7E2] hover:border-[#DFD2CA] rounded-xl px-3 pr-8 text-xs font-semibold text-[#43423E] focus:outline-hidden focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors cursor-pointer appearance-none truncate"
               >
                 <option value="featured">Featured / Default</option>
                 <option value="price-low">Price: Low to High</option>
@@ -350,69 +711,6 @@ const ProductGridComponent: React.FC<ProductGridProps> = ({
               <ArrowUpDown className="absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#6B6862] pointer-events-none" />
             </div>
           </div>
-        </div>
-
-        {/* Horizontal Scrollable Category Filter Chips OR Compact Select if categories > 7 */}
-        <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-          {categories.length > 7 ? (
-            <div className="relative w-full sm:max-w-xs">
-              <label htmlFor="category-select" className="sr-only">
-                Filter by Category
-              </label>
-              <select
-                id="category-select"
-                value={selectedCategory}
-                onChange={(e) => setSelectedCategory(e.target.value)}
-                className="w-full min-h-[42px] bg-white border border-[#EFE7E2] hover:border-[#DFD2CA] rounded-xl px-3.5 pr-9 text-sm font-semibold text-[#43423E] focus:outline-hidden focus:border-[#C93B2C] focus:ring-2 focus:ring-[#C93B2C]/20 transition-colors cursor-pointer appearance-none"
-              >
-                {categories.map((cat) => {
-                  const count = cat === 'All' ? indexedProducts.length : categoryCounts.get(cat) || 0;
-                  return (
-                    <option key={cat} value={cat}>
-                      Category: {cat} ({count})
-                    </option>
-                  );
-                })}
-              </select>
-              <Tag className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[#F46353] pointer-events-none" />
-            </div>
-          ) : (
-            <div
-              className="flex gap-2 overflow-x-auto pb-1 no-scrollbar -mx-4 px-4 sm:mx-0 sm:px-0 flex-nowrap"
-              role="tablist"
-              aria-label="Product categories"
-            >
-              {categories.map((cat) => {
-                const isActive = selectedCategory.toLowerCase() === cat.toLowerCase();
-                const count = cat === 'All' ? indexedProducts.length : categoryCounts.get(cat) || 0;
-                return (
-                  <button
-                    key={cat}
-                    type="button"
-                    role="tab"
-                    aria-selected={isActive}
-                    onClick={() => {
-                      setSelectedCategory(cat);
-                    }}
-                    className={`min-h-[40px] inline-flex items-center gap-1.5 text-sm px-4 py-2 rounded-full font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-1 ${
-                      isActive
-                        ? 'bg-[#43423E] text-white border border-[#43423E]'
-                        : 'bg-white text-[#43423E] border border-[#EFE7E2] hover:bg-[#FFF7F4] hover:border-[#F46353]/50'
-                    }`}
-                  >
-                    <span>{cat}</span>
-                    <span
-                      className={`text-[11px] font-medium tabular-nums ${
-                        isActive ? 'text-[#FCECE5]' : 'text-[#6B6862]'
-                      }`}
-                    >
-                      {count}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
         </div>
 
         {/* Active Filter Removable Pills Bar */}
@@ -474,15 +772,23 @@ const ProductGridComponent: React.FC<ProductGridProps> = ({
       {/* Product Grid */}
       {displayedProducts.length > 0 ? (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5 sm:gap-5 lg:gap-6">
-          {displayedProducts.map((p, idx) => (
-            <ProductCard
-              key={p.id}
-              product={p}
-              isAboveFold={idx < 4}
-              onAddToCart={onAddToCart}
-              onSelectProduct={onSelectProduct}
-            />
-          ))}
+          {displayedProducts.map((p, idx) => {
+            const existingBaseInCart =
+              (cartBaseQtyByProductId?.get(p.id) || 0) +
+              (p.productId && p.productId !== p.id
+                ? cartBaseQtyByProductId?.get(p.productId) || 0
+                : 0);
+            return (
+              <ProductCard
+                key={p.id}
+                product={p}
+                isAboveFold={idx < 4}
+                existingBaseInCart={existingBaseInCart}
+                onAddToCart={onAddToCart}
+                onSelectProduct={onSelectProduct}
+              />
+            );
+          })}
         </div>
       ) : (
         <div className="bg-white rounded-2xl border border-[#EFE7E2] p-10 sm:p-12 text-center max-w-lg mx-auto space-y-4">
