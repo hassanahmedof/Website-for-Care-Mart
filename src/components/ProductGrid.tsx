@@ -25,6 +25,7 @@ interface ProductGridProps {
     unitPrice: number,
     qty: number
   ) => void;
+  onSelectProduct?: (product: StorefrontCatalogItem) => void;
 }
 
 type SortOption = 'featured' | 'price-low' | 'price-high' | 'stock-first';
@@ -56,6 +57,7 @@ const ProductGridComponent: React.FC<ProductGridProps> = ({
   searchQuery,
   onClearSearch,
   onAddToCart,
+  onSelectProduct,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [selectedBrand, setSelectedBrand] = useState<string>('All');
@@ -478,6 +480,7 @@ const ProductGridComponent: React.FC<ProductGridProps> = ({
               product={p}
               isAboveFold={idx < 4}
               onAddToCart={onAddToCart}
+              onSelectProduct={onSelectProduct}
             />
           ))}
         </div>

@@ -2,7 +2,6 @@ import React, { useState, useRef, useEffect, useMemo, useDeferredValue } from 'r
 import { ShoppingBag, Search, Phone, X, ShieldCheck, Tag, Sparkles, Package } from 'lucide-react';
 import type { StorefrontCatalogItem, StorefrontMeta } from '../types/storefront';
 import { computeStorefrontDeliverySummary } from './CheckoutModal';
-import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderProps {
   meta: StorefrontMeta | null;
@@ -337,9 +336,8 @@ export const Header: React.FC<HeaderProps> = ({
             <span aria-hidden="true" className="text-[#F4A881] shrink-0">·</span>
             <span className="truncate text-[#FCECE5]">{deliveryMessage}</span>
           </div>
-          <div className="flex items-center gap-3 shrink-0">
-            <PWAInstallButton />
-            {meta?.phone && (
+          {meta?.phone && (
+            <div className="flex items-center gap-3 shrink-0">
               <a
                 href={`tel:${meta.phone.replace(/\s+/g, '')}`}
                 className="hidden sm:inline-flex items-center gap-1.5 text-white hover:text-[#FCECE5] transition-colors whitespace-nowrap font-medium"
@@ -347,8 +345,8 @@ export const Header: React.FC<HeaderProps> = ({
                 <Phone className="w-3.5 h-3.5 text-[#F4A881]" />
                 <span className="tabular-nums">{meta.phone}</span>
               </a>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -435,11 +433,11 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             type="button"
             onClick={onOpenOrderTracker}
-            className="hidden sm:inline-flex items-center gap-1.5 min-h-[42px] bg-[#FFF7F4] hover:bg-[#FCECE5] text-[#43423E] border border-[#EFE7E2] text-xs font-semibold px-3.5 rounded-xl transition-colors cursor-pointer"
+            className="inline-flex items-center justify-center gap-1.5 w-[42px] h-[42px] sm:w-auto sm:px-3.5 bg-[#FFF7F4] hover:bg-[#FCECE5] text-[#43423E] border border-[#EFE7E2] text-xs font-semibold rounded-xl transition-colors shrink-0 cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-2"
             aria-label="Track orders and history"
           >
-            <Package className="w-4 h-4 text-[#F46353]" />
-            <span>Orders</span>
+            <Package className="w-4 h-4 text-[#F46353] shrink-0" />
+            <span className="hidden sm:inline">Orders</span>
           </button>
 
           <button
@@ -496,17 +494,6 @@ export const Header: React.FC<HeaderProps> = ({
           )}
         </div>
         {renderDropdownContent()}
-
-        <div className="flex sm:hidden items-center justify-between pt-1">
-          <button
-            type="button"
-            onClick={onOpenOrderTracker}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#C93B2C] bg-[#FFF7F4] border border-[#EFE7E2] px-3 py-1.5 rounded-lg"
-          >
-            <Package className="w-3.5 h-3.5" />
-            <span>Track Orders &amp; History</span>
-          </button>
-        </div>
       </div>
     </header>
   );

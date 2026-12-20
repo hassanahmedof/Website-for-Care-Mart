@@ -2,6 +2,32 @@ import React, { useState, useEffect, useRef, useMemo, memo } from 'react';
 import { Package, Plus, Check, Minus } from 'lucide-react';
 import type { StorefrontCatalogItem, StorefrontPackagingOption } from '../types/storefront';
 
+export interface ProductUnitOption {
+  unitName: string;
+  conversionQty: number;
+  salePrice: number;
+}
+
+export function buildProductUnitsList(product: StorefrontCatalogItem): ProductUnitOption[] {
+  const baseUnit = product.baseUnit || product.unit || 'Piece';
+  const basePrice = Number(product.salePrice) || 0;
+  const validPkgs: StorefrontPackagingOption[] = (product.packagingUnits || []).filter(
+    (p) => p && p.unitName && Number(p.conversionQty) > 0 && p.allowSale !== false
+  );
+  return [
+    {
+      unitName: baseUnit,
+      conversionQty: 1,
+      salePrice: basePrice,
+    },
+    ...validPkgs.map((p) => ({
+      unitName: p.unitName,
+      conversionQty: Number(p.conversionQty),
+      salePrice: Number(p.salePrice) > 0 ? Number(p.salePrice) : basePrice * Number(p.conversionQty),
+    })),
+  ];
+}
+
 interface ProductCardProps {
   product: StorefrontCatalogItem;
   isAboveFold?: boolean;
@@ -12,33 +38,17 @@ interface ProductCardProps {
     unitPrice: number,
     qty: number
   ) => void;
+  onSelectProduct?: (product: StorefrontCatalogItem) => void;
 }
 
 const ProductCardComponent: React.FC<ProductCardProps> = ({
   product,
   isAboveFold = false,
   onAddToCart,
+  onSelectProduct,
 }) => {
-  const baseUnit = product.baseUnit || product.unit || 'Piece';
-  const basePrice = Number(product.salePrice) || 0;
 
-  const unitsList = useMemo(() => {
-    const validPkgs: StorefrontPackagingOption[] = (product.packagingUnits || []).filter(
-      (p) => p && p.unitName && Number(p.conversionQty) > 0 && p.allowSale !== false
-    );
-    return [
-      {
-        unitName: baseUnit,
-        conversionQty: 1,
-        salePrice: basePrice,
-      },
-      ...validPkgs.map((p) => ({
-        unitName: p.unitName,
-        conversionQty: Number(p.conversionQty),
-        salePrice: Number(p.salePrice) > 0 ? Number(p.salePrice) : basePrice * Number(p.conversionQty),
-      })),
-    ];
-  }, [baseUnit, basePrice, product.packagingUnits]);
+  const unitsList = useMemo(() => buildProductUnitsList(product), [product]);
 
   const [selectedUnitIdx, setSelectedUnitIdx] = useState(0);
   const [quantity, setQuantity] = useState(1);
@@ -95,7 +105,35 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
     >
       {/* Aspect-square image container (CLS = 0) */}
       <div className="relative aspect-square w-full bg-[#FFF7F4] overflow-hidden flex items-center justify-center">
-        {product.image && !imgFailed ? (
+        {onSelectProduct ? (
+          <button
+            type="button"
+            onClick={() => onSelectProduct(product)}
+            aria-label={`View details for ${product.name}`}
+            className="w-full h-full flex items-center justify-center cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#C93B2C]"
+          >
+            {product.image && !imgFailed ? (
+              <img
+                src={product.image}
+                alt={imageAlt}
+                loading={isAboveFold ? 'eager' : 'lazy'}
+                decoding="async"
+                referrerPolicy="no-referrer"
+                onError={() => setImgFailed(true)}
+                className={`w-full h-full object-contain p-3 sm:p-4 transition-transform duration-200 ${
+                  isOutOfStock ? 'opacity-60' : 'hover:scale-[1.03]'
+                }`}
+              />
+            ) : (
+              <div className="flex flex-col items-center justify-center text-[#6B6862] p-4 text-center">
+                <Package className="w-10 h-10 stroke-[1.5] mb-1.5 text-[#F46353]/65" />
+                <span className="text-[11px] font-medium text-[#6B6862] line-clamp-1">
+                  {product.brand || 'Hifazat Care'}
+                </span>
+              </div>
+            )}
+          </button>
+        ) : product.image && !imgFailed ? (
           <img
             src={product.image}
             alt={imageAlt}
@@ -118,11 +156,11 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
 
         {/* Restrained urgency badge ONLY for low stock or out-of-stock */}
         {isOutOfStock ? (
-          <span className="absolute top-2.5 left-2.5 bg-[#43423E] text-white text-[11px] font-semibold px-2 py-0.5 rounded-md">
+          <span className="pointer-events-none absolute top-2.5 left-2.5 bg-[#43423E] text-white text-[11px] font-semibold px-2 py-0.5 rounded-md">
             Out of stock
           </span>
         ) : isLowStock ? (
-          <span className="absolute top-2.5 left-2.5 bg-[#FEF3C7] text-[#8A4B08] border border-[#F59E0B]/30 text-[11px] font-semibold px-2 py-0.5 rounded-md tabular-nums">
+          <span className="pointer-events-none absolute top-2.5 left-2.5 bg-[#FEF3C7] text-[#8A4B08] border border-[#F59E0B]/30 text-[11px] font-semibold px-2 py-0.5 rounded-md tabular-nums">
             Only {currentStock} left
           </span>
         ) : null}
@@ -137,7 +175,17 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
             </p>
           )}
           <h3 className="font-display font-semibold text-[#43423E] text-sm sm:text-[15px] leading-snug line-clamp-2 min-h-[2.5em]">
-            {product.name}
+            {onSelectProduct ? (
+              <button
+                type="button"
+                onClick={() => onSelectProduct(product)}
+                className="w-full text-left cursor-pointer hover:text-[#C93B2C] transition-colors rounded-sm focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[#C93B2C] focus-visible:ring-offset-1"
+              >
+                {product.name}
+              </button>
+            ) : (
+              product.name
+            )}
           </h3>
         </div>
 

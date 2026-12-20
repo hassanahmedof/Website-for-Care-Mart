@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import {
   Loader2,
   AlertTriangle,
@@ -28,6 +28,8 @@ import { CheckoutModal, computeStorefrontDeliverySummary } from './components/Ch
 import { OrderConfirmationModal } from './components/OrderConfirmationModal';
 import { OrderStatusModal } from './components/OrderStatusModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
+
+const ProductDetailModal = lazy(() => import('./components/ProductDetailModal'));
 
 export function areMetaSnapshotsEqual(
   prev: StorefrontMeta | null,
@@ -132,6 +134,7 @@ export default function App() {
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isCheckoutOpen, setIsCheckoutOpen] = useState(false);
   const [isOrderTrackerOpen, setIsOrderTrackerOpen] = useState(false);
+  const [selectedProduct, setSelectedProduct] = useState<StorefrontCatalogItem | null>(null);
   const [confirmedOrder, setConfirmedOrder] = useState<{
     orderId: string;
     orderNumber: string;
@@ -489,6 +492,38 @@ export default function App() {
     setConfirmedOrder(null);
   }, []);
 
+  const handleSelectProduct = useCallback((product: StorefrontCatalogItem) => {
+    setSelectedProduct(product);
+  }, []);
+
+  const handleCloseProductModal = useCallback(() => {
+    setSelectedProduct(null);
+  }, []);
+
+  const resolvedSelectedProduct = useMemo(() => {
+    if (!selectedProduct) return null;
+    const latest =
+      catalogProductMap.get(selectedProduct.id) ||
+      catalogProductMap.get(selectedProduct.productId) ||
+      null;
+    if (!latest || !latest.isActive) return null;
+    return latest;
+  }, [selectedProduct, catalogProductMap]);
+
+  const selectedProductCartBaseQty = useMemo(() => {
+    if (!resolvedSelectedProduct) return 0;
+    let total = 0;
+    for (const item of cartItems) {
+      if (
+        item.productId === resolvedSelectedProduct.id ||
+        item.productId === resolvedSelectedProduct.productId
+      ) {
+        total += item.baseQuantity;
+      }
+    }
+    return total;
+  }, [cartItems, resolvedSelectedProduct]);
+
   const handleAddToCart = useCallback((
     product: StorefrontCatalogItem,
     unitName: string,
@@ -553,6 +588,24 @@ export default function App() {
       return next;
     });
   }, [shopId]);
+
+  const handleModalAddToCart = useCallback(
+    (
+      product: StorefrontCatalogItem,
+      unitName: string,
+      conversionFactor: number,
+      unitPrice: number,
+      qty: number
+    ) => {
+      const latest =
+        catalogProductMap.get(product.id) ||
+        catalogProductMap.get(product.productId) ||
+        null;
+      if (!latest || !latest.isActive) return;
+      handleAddToCart(latest, unitName, conversionFactor, unitPrice, qty);
+    },
+    [catalogProductMap, handleAddToCart]
+  );
 
   const handleUpdateQuantity = useCallback((productId: string, unitName: string, delta: number) => {
     if (!shopId) return;
@@ -677,7 +730,11 @@ export default function App() {
       ? `Standard delivery is Rs. ${deliveryFeeSetting.toLocaleString()}, and delivery is free on orders of Rs. ${freeThreshold.toLocaleString()} or more. The exact total is shown automatically before you place your order.`
       : `Standard delivery is Rs. ${deliveryFeeSetting.toLocaleString()}. The exact total is shown automatically in your bag and at checkout before you place your order.`;
   const showMobileStickyCart =
-    cartItems.length > 0 && !isCartOpen && !isCheckoutOpen && !confirmedOrder;
+    cartItems.length > 0 &&
+    !isCartOpen &&
+    !isCheckoutOpen &&
+    !confirmedOrder &&
+    !selectedProduct;
 
   if (isLoading) {
     return (
@@ -787,6 +844,7 @@ export default function App() {
           searchQuery={searchQuery}
           onClearSearch={handleClearSearch}
           onAddToCart={handleAddToCart}
+          onSelectProduct={handleSelectProduct}
         />
 
         <section
@@ -993,6 +1051,18 @@ export default function App() {
         meta={meta}
         onClose={handleCloseConfirmation}
       />
+
+      {selectedProduct && (
+        <Suspense fallback={null}>
+          <ProductDetailModal
+            isOpen={true}
+            product={resolvedSelectedProduct}
+            existingBaseInCart={selectedProductCartBaseQty}
+            onClose={handleCloseProductModal}
+            onAddToCart={handleModalAddToCart}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
