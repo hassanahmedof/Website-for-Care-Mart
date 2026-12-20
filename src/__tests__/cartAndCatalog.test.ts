@@ -458,11 +458,70 @@ describe('App Catalog Refresh Deduplication, Map Lookup & Empty-Catalog Cart Saf
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120_500);
     });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(180_000);
+    });
 
     expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(
       screen.getByText(/Daily database read quota reached — showing previously loaded catalog/i)
     ).toBeTruthy();
+  });
+
+  it('suppresses warning banner and preserves loaded catalog on transient background refresh failure', async () => {
+    const shopId = 'shop_test_transient';
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(storefrontService, 'discoverShopId').mockResolvedValue(shopId);
+
+    const fetchSpy = vi
+      .spyOn(storefrontService, 'fetchStorefrontCatalogSnapshot')
+      .mockResolvedValueOnce({
+        shopId,
+        meta: {
+          ownerUid: shopId,
+          shopName: 'CareMart',
+          phone: '0300',
+          address: 'Karachi',
+          currency: 'PKR',
+          deliveryFee: 150,
+        },
+        items: [
+          {
+            id: 'p_keep',
+            ownerUid: shopId,
+            productId: 'p_keep',
+            name: 'Baby Powder',
+            category: 'Baby Care',
+            brand: 'CareMart',
+            salePrice: 400,
+            currentStock: 6,
+            unit: 'Bottle',
+            baseUnit: 'Bottle',
+            packagingUnits: [],
+            image: '',
+            isActive: true,
+          },
+        ],
+        fetchedAt: '2026-12-19T12:00:00.000Z',
+      })
+      .mockRejectedValueOnce(new Error('Temporary network blip'));
+
+    render(createElement(App));
+
+    await waitFor(() => {
+      expect(screen.getByText('Baby Powder')).toBeTruthy();
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300_500);
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('Baby Powder')).toBeTruthy();
+    expect(screen.queryByText(/Showing previously loaded prices and stock/i)).toBeNull();
+    expect(screen.queryByText(/Daily database read quota reached/i)).toBeNull();
   });
 });
 

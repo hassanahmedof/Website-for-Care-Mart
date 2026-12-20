@@ -364,11 +364,9 @@ export default function App() {
       if (!hasLoadedInitialRef.current) {
         setInitError(errMsg);
         setIsLoading(false);
-      } else {
+      } else if (isQuotaError) {
         setRefreshWarning(
-          isQuotaError
-            ? 'Daily database read quota reached — showing previously loaded prices and stock.'
-            : 'Showing previously loaded prices and stock.'
+          'Daily database read quota reached — showing previously loaded prices and stock.'
         );
       }
     } finally {
@@ -383,6 +381,9 @@ export default function App() {
     if (!shopId) return;
     void loadCatalogSnapshot();
 
+    // Match server CATALOG_CACHE_TTL_MS (5 minutes) so idle open tabs do not poll unnecessarily
+    const CATALOG_SYNC_INTERVAL_MS = 300_000;
+
     const intervalId = setInterval(() => {
       if (
         typeof document !== 'undefined' &&
@@ -392,7 +393,7 @@ export default function App() {
       ) {
         void loadCatalogSnapshot({ background: true });
       }
-    }, 120_000);
+    }, CATALOG_SYNC_INTERVAL_MS);
 
     const handleVisibilityChange = () => {
       if (
@@ -402,7 +403,7 @@ export default function App() {
         Date.now() >= quotaCooldownUntilRef.current
       ) {
         const lastTime = lastSyncedAtRef.current ? Date.parse(lastSyncedAtRef.current) : 0;
-        if (!lastTime || Date.now() - lastTime >= 120_000) {
+        if (!lastTime || Date.now() - lastTime >= CATALOG_SYNC_INTERVAL_MS) {
           void loadCatalogSnapshot({ background: true });
         }
       }
