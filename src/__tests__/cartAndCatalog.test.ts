@@ -12,6 +12,7 @@ import { ProductDetailModal } from '../components/ProductDetailModal';
 import { ProductGrid } from '../components/ProductGrid';
 import { ProductCard } from '../components/ProductCard';
 import { Header } from '../components/Header';
+import { PwaUpdatePrompt } from '../components/PwaUpdatePrompt';
 import * as storefrontService from '../lib/storefrontService';
 
 describe('Cart Management & Real-time Stock Clamping', () => {
@@ -933,5 +934,128 @@ describe('Searchable Filters, Mobile Scroll Lock, Circular Cart & Cross-Unit Sto
     });
   });
 });
+
+describe('PwaUpdatePrompt Safety', () => {
+  const originalLocation = window.location;
+  const originalServiceWorker = navigator.serviceWorker;
+
+  function createMockServiceWorker(initialWaiting: ServiceWorker | null) {
+    const swListeners = new Map<string, Set<EventListener>>();
+    const regListeners = new Map<string, Set<EventListener>>();
+    const reloadSpy = vi.fn();
+
+    const registration = {
+      waiting: initialWaiting,
+      installing: null as ServiceWorker | null,
+      addEventListener: vi.fn((type: string, cb: EventListener) => {
+        if (!regListeners.has(type)) regListeners.set(type, new Set());
+        regListeners.get(type)!.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: EventListener) => {
+        regListeners.get(type)?.delete(cb);
+      }),
+    };
+
+    const swMock = {
+      controller: {} as ServiceWorker,
+      getRegistration: vi.fn().mockResolvedValue(registration),
+      addEventListener: vi.fn((type: string, cb: EventListener) => {
+        if (!swListeners.has(type)) swListeners.set(type, new Set());
+        swListeners.get(type)!.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: EventListener) => {
+        swListeners.get(type)?.delete(cb);
+      }),
+    };
+
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: swMock,
+    });
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, reload: reloadSpy },
+    });
+
+    const emitControllerChange = () => {
+      swListeners.get('controllerchange')?.forEach((cb) => cb(new Event('controllerchange')));
+    };
+
+    return { reloadSpy, registration, swMock, emitControllerChange };
+  }
+
+  afterEach(() => {
+    cleanup();
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: originalServiceWorker,
+    });
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: originalLocation,
+    });
+  });
+
+  it('hides notification when blocked (cart/checkout) or offline, and never force-reloads on external controllerchange', async () => {
+    const waitingWorker = { postMessage: vi.fn() } as unknown as ServiceWorker;
+    const { reloadSpy, emitControllerChange } = createMockServiceWorker(waitingWorker);
+
+    const { rerender } = render(
+      createElement(PwaUpdatePrompt, { isOffline: false, isBlocked: true })
+    );
+    await act(async () => {});
+    expect(screen.queryByText(/A new version is available/i)).toBeNull();
+
+    emitControllerChange();
+    expect(reloadSpy).not.toHaveBeenCalled();
+
+    rerender(createElement(PwaUpdatePrompt, { isOffline: true, isBlocked: false }));
+    expect(screen.queryByText(/A new version is available/i)).toBeNull();
+
+    rerender(createElement(PwaUpdatePrompt, { isOffline: false, isBlocked: false }));
+    expect(screen.getByText(/A new version is available/i)).toBeTruthy();
+
+    emitControllerChange();
+    expect(reloadSpy).not.toHaveBeenCalled();
+  });
+
+  it('sends SKIP_WAITING only when user clicks Refresh and reloads at most once on controllerchange', async () => {
+    const postMessage = vi.fn();
+    const waitingWorker = { postMessage } as unknown as ServiceWorker;
+    const { reloadSpy, emitControllerChange } = createMockServiceWorker(waitingWorker);
+
+    render(createElement(PwaUpdatePrompt, { isOffline: false, isBlocked: false }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Refresh/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Refresh/i }));
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+
+    emitControllerChange();
+    emitControllerChange();
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows dismissing the update prompt without activating or reloading', async () => {
+    const postMessage = vi.fn();
+    const waitingWorker = { postMessage } as unknown as ServiceWorker;
+    const { reloadSpy } = createMockServiceWorker(waitingWorker);
+
+    render(createElement(PwaUpdatePrompt, { isOffline: false, isBlocked: false }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Dismiss update notification/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Dismiss update notification/i }));
+    expect(screen.queryByText(/A new version is available/i)).toBeNull();
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(reloadSpy).not.toHaveBeenCalled();
+  });
+});
+
 
 

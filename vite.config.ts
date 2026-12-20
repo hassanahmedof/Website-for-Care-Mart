@@ -32,6 +32,9 @@ export default defineConfig(() => {
             },
           ],
         },
+        workbox: {
+          navigateFallbackDenylist: [/^\/api\//],
+        },
         devOptions: {
           enabled: false,
           type: 'module',

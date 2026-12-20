@@ -28,6 +28,7 @@ import { CheckoutModal, computeStorefrontDeliverySummary } from './components/Ch
 import { OrderConfirmationModal } from './components/OrderConfirmationModal';
 import { OrderStatusModal } from './components/OrderStatusModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { PwaUpdatePrompt } from './components/PwaUpdatePrompt';
 
 const ProductDetailModal = lazy(() => import('./components/ProductDetailModal'));
 
@@ -866,6 +867,10 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#FFFCFA] text-[#43423E] flex flex-col selection:bg-[#FCECE5] selection:text-[#C93B2C]">
       <OfflineIndicator />
+      <PwaUpdatePrompt
+        isOffline={isOffline}
+        isBlocked={isCheckoutOpen || Boolean(confirmedOrder) || cartItems.length > 0}
+      />
 
       {isOffline && (
         <div className="bg-[#43423E] text-white text-xs font-medium py-2 px-4">
