@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { X, Package, Plus, Minus, Check } from 'lucide-react';
 import type { StorefrontCatalogItem } from '../types/storefront';
 import { buildProductUnitsList } from './ProductCard';
@@ -28,10 +28,25 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   const [quantity, setQuantity] = useState(1);
   const [imgFailed, setImgFailed] = useState(false);
   const [addedFeedback, setAddedFeedback] = useState(false);
+  const addedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearAddedTimer = () => {
+    if (addedTimerRef.current) {
+      clearTimeout(addedTimerRef.current);
+      addedTimerRef.current = null;
+    }
+  };
 
   const productId = product?.id ?? null;
 
   useEffect(() => {
+    return () => {
+      clearAddedTimer();
+    };
+  }, []);
+
+  useEffect(() => {
+    clearAddedTimer();
     setSelectedUnitIdx(0);
     setQuantity(1);
     setImgFailed(false);
@@ -131,17 +146,20 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   const imageAlt = product.brand ? `${product.name} by ${product.brand}` : product.name;
 
   const handleSelectUnit = (idx: number) => {
+    clearAddedTimer();
     setSelectedUnitIdx(idx);
     setQuantity(1);
     setAddedFeedback(false);
   };
 
   const handleDecreaseQty = () => {
+    clearAddedTimer();
     setQuantity((q) => Math.max(1, q - 1));
     setAddedFeedback(false);
   };
 
   const handleIncreaseQty = () => {
+    clearAddedTimer();
     setQuantity((q) => Math.min(effectiveMax, Math.max(1, q) + 1));
     setAddedFeedback(false);
   };
@@ -155,6 +173,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
       effectiveMax <= 0 ||
       clampedQuantity <= 0
     ) {
+      clearAddedTimer();
       setAddedFeedback(false);
       return;
     }
@@ -165,9 +184,14 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
       activeUnit.salePrice,
       clampedQuantity
     );
+    clearAddedTimer();
     if (accepted === true) {
       setQuantity(1);
       setAddedFeedback(true);
+      addedTimerRef.current = setTimeout(() => {
+        setAddedFeedback(false);
+        addedTimerRef.current = null;
+      }, 1200);
     } else {
       setAddedFeedback(false);
     }
@@ -275,7 +299,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                     const isSelected = safeUnitIdx === idx;
                     return (
                       <button
-                        key={u.unitName}
+                        key={`${u.unitName}-${u.conversionQty}-${idx}`}
                         type="button"
                         onClick={() => handleSelectUnit(idx)}
                         aria-pressed={isSelected}
@@ -299,9 +323,9 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                     All Selling Units
                   </p>
                   <ul className="divide-y divide-[#EFE7E2]">
-                    {unitsList.map((u) => (
+                    {unitsList.map((u, idx) => (
                       <li
-                        key={u.unitName}
+                        key={`${u.unitName}-${u.conversionQty}-${idx}`}
                         className="flex items-center justify-between gap-2 py-1.5 text-xs text-[#43423E]"
                       >
                         <span className="font-medium truncate">

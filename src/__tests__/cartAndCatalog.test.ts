@@ -1055,7 +1055,120 @@ describe('PwaUpdatePrompt Safety', () => {
     expect(postMessage).not.toHaveBeenCalled();
     expect(reloadSpy).not.toHaveBeenCalled();
   });
+
+  it('defers reload if cart/checkout becomes blocked after clicking Refresh before controllerchange fires', async () => {
+    const postMessage = vi.fn();
+    const waitingWorker = { postMessage } as unknown as ServiceWorker;
+    const { reloadSpy, emitControllerChange } = createMockServiceWorker(waitingWorker);
+
+    const { rerender } = render(
+      createElement(PwaUpdatePrompt, { isOffline: false, isBlocked: false })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Refresh/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Refresh/i }));
+    expect(postMessage).toHaveBeenCalledWith({ type: 'SKIP_WAITING' });
+
+    // User adds an item or enters checkout before controllerchange fires
+    rerender(createElement(PwaUpdatePrompt, { isOffline: false, isBlocked: true }));
+    emitControllerChange();
+    expect(reloadSpy).not.toHaveBeenCalled();
+
+    // Still blocked even if offline flips while blocked
+    rerender(createElement(PwaUpdatePrompt, { isOffline: true, isBlocked: false }));
+    expect(reloadSpy).not.toHaveBeenCalled();
+
+    // Once safe (online and not blocked), deferred user-approved reload runs exactly once
+    rerender(createElement(PwaUpdatePrompt, { isOffline: false, isBlocked: false }));
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+    emitControllerChange();
+    expect(reloadSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers isUpdating when controllerchange never fires so user can retry cleanly', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const postMessage = vi.fn();
+      const waitingWorker = { postMessage } as unknown as ServiceWorker;
+      const { reloadSpy, emitControllerChange } = createMockServiceWorker(waitingWorker);
+
+      render(createElement(PwaUpdatePrompt, { isOffline: false, isBlocked: false }));
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: /Refresh/i })).toBeTruthy();
+      });
+
+      const refreshBtn = screen.getByRole('button', { name: /Refresh/i }) as HTMLButtonElement;
+      fireEvent.click(refreshBtn);
+      expect(postMessage).toHaveBeenCalledTimes(1);
+      expect((screen.getByRole('button', { name: /Updating…/i }) as HTMLButtonElement).disabled).toBe(true);
+
+      // Simulate activation hanging past recovery timeout
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_500);
+      });
+
+      const retryBtn = screen.getByRole('button', { name: /Refresh/i }) as HTMLButtonElement;
+      expect(retryBtn.disabled).toBe(false);
+
+      // Consent was reset on failure, so a stray late controllerchange does not force reload
+      emitControllerChange();
+      expect(reloadSpy).not.toHaveBeenCalled();
+
+      // User can retry successfully
+      fireEvent.click(retryBtn);
+      expect(postMessage).toHaveBeenCalledTimes(2);
+      emitControllerChange();
+      expect(reloadSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers isUpdating immediately if the waiting service worker becomes redundant', async () => {
+    const listeners = new Set<EventListener>();
+    const postMessage = vi.fn();
+    const waitingWorker = {
+      state: 'installed',
+      postMessage,
+      addEventListener: vi.fn((type: string, cb: EventListener) => {
+        if (type === 'statechange') listeners.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: EventListener) => {
+        if (type === 'statechange') listeners.delete(cb);
+      }),
+    } as unknown as ServiceWorker & { state: string };
+    const { reloadSpy } = createMockServiceWorker(waitingWorker);
+
+    const { unmount } = render(
+      createElement(PwaUpdatePrompt, { isOffline: false, isBlocked: false })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Refresh/i })).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Refresh/i }));
+    expect((screen.getByRole('button', { name: /Updating…/i }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Waiting worker fails to activate and transitions to redundant
+    act(() => {
+      waitingWorker.state = 'redundant';
+      listeners.forEach((cb) => cb(new Event('statechange')));
+    });
+
+    const retryBtn = screen.getByRole('button', { name: /Refresh/i }) as HTMLButtonElement;
+    expect(retryBtn.disabled).toBe(false);
+    expect(reloadSpy).not.toHaveBeenCalled();
+    expect(listeners.size).toBe(0);
+
+    unmount();
+  });
 });
+
 
 
 

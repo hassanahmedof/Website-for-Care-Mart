@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 
+const UPDATE_RECOVERY_TIMEOUT_MS = 10_000;
+
 interface PwaUpdatePromptProps {
   isOffline: boolean;
   isBlocked: boolean;
@@ -15,7 +17,36 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
   const [isUpdating, setIsUpdating] = useState(false);
 
   const userApprovedReloadRef = useRef(false);
+  const pendingReloadRef = useRef(false);
   const reloadingRef = useRef(false);
+  const isBlockedRef = useRef(isBlocked);
+  const isOfflineRef = useRef(isOffline);
+  const isDismissedRef = useRef(isDismissed);
+  const recoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const waitingWorkerRef = useRef<ServiceWorker | null>(null);
+  const waitingStateListenerRef = useRef<(() => void) | null>(null);
+
+  isBlockedRef.current = isBlocked;
+  isOfflineRef.current = isOffline;
+  isDismissedRef.current = isDismissed;
+
+  const clearRecoveryTimer = () => {
+    if (recoveryTimerRef.current) {
+      clearTimeout(recoveryTimerRef.current);
+      recoveryTimerRef.current = null;
+    }
+  };
+
+  const detachWaitingStateListener = () => {
+    if (waitingWorkerRef.current && waitingStateListenerRef.current) {
+      waitingWorkerRef.current.removeEventListener(
+        'statechange',
+        waitingStateListenerRef.current
+      );
+    }
+    waitingWorkerRef.current = null;
+    waitingStateListenerRef.current = null;
+  };
 
   useEffect(() => {
     if (
@@ -56,7 +87,19 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
     };
 
     const handleControllerChange = () => {
+      clearRecoveryTimer();
+      detachWaitingStateListener();
       if (!userApprovedReloadRef.current || reloadingRef.current) return;
+
+      if (isBlockedRef.current || isOfflineRef.current || isDismissedRef.current) {
+        pendingReloadRef.current = true;
+        if (isMounted) {
+          setIsUpdating(false);
+        }
+        return;
+      }
+
+      pendingReloadRef.current = false;
       reloadingRef.current = true;
       window.location.reload();
     };
@@ -82,22 +125,78 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
 
     return () => {
       isMounted = false;
+      clearRecoveryTimer();
+      detachWaitingStateListener();
       navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
       activeRegistration?.removeEventListener('updatefound', handleUpdateFound);
       trackedInstalling?.removeEventListener('statechange', handleStateChange);
     };
   }, []);
 
+  useEffect(() => {
+    if (
+      pendingReloadRef.current &&
+      userApprovedReloadRef.current &&
+      !isBlocked &&
+      !isOffline &&
+      !isDismissed &&
+      !reloadingRef.current
+    ) {
+      clearRecoveryTimer();
+      pendingReloadRef.current = false;
+      reloadingRef.current = true;
+      window.location.reload();
+    }
+  }, [isBlocked, isOffline, isDismissed]);
+
   const handleRefresh = () => {
-    if (!waitingWorker || isOffline || isBlocked || isUpdating) return;
+    if (!waitingWorker || isOfflineRef.current || isBlockedRef.current || isUpdating || reloadingRef.current) {
+      return;
+    }
+
+    clearRecoveryTimer();
+    detachWaitingStateListener();
     setIsUpdating(true);
     userApprovedReloadRef.current = true;
+    pendingReloadRef.current = false;
+
+    const resetUpdatingState = () => {
+      clearRecoveryTimer();
+      detachWaitingStateListener();
+      if (reloadingRef.current || pendingReloadRef.current) return;
+      userApprovedReloadRef.current = false;
+      setIsUpdating(false);
+    };
+
+    if (typeof waitingWorker.addEventListener === 'function') {
+      const handleWaitingStateChange = () => {
+        if (waitingWorker.state === 'redundant') {
+          resetUpdatingState();
+        }
+      };
+      waitingWorkerRef.current = waitingWorker;
+      waitingStateListenerRef.current = handleWaitingStateChange;
+      waitingWorker.addEventListener('statechange', handleWaitingStateChange);
+    }
+
+    recoveryTimerRef.current = setTimeout(() => {
+      resetUpdatingState();
+    }, UPDATE_RECOVERY_TIMEOUT_MS);
+
     try {
       waitingWorker.postMessage({ type: 'SKIP_WAITING' });
     } catch {
-      userApprovedReloadRef.current = false;
-      setIsUpdating(false);
+      resetUpdatingState();
     }
+  };
+
+  const handleDismiss = () => {
+    clearRecoveryTimer();
+    detachWaitingStateListener();
+    userApprovedReloadRef.current = false;
+    pendingReloadRef.current = false;
+    setIsUpdating(false);
+    setIsDismissed(true);
   };
 
   if (!waitingWorker || isDismissed || isOffline || isBlocked) {
@@ -125,7 +224,7 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
         </button>
         <button
           type="button"
-          onClick={() => setIsDismissed(true)}
+          onClick={handleDismiss}
           aria-label="Dismiss update notification"
           className="w-8 h-8 flex items-center justify-center rounded-lg text-white/75 hover:text-white hover:bg-white/10 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-white"
         >

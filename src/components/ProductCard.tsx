@@ -243,7 +243,7 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
                 const isSelected = safeUnitIdx === idx;
                 return (
                   <button
-                    key={u.unitName}
+                    key={`${u.unitName}-${u.conversionQty}-${idx}`}
                     type="button"
                     aria-pressed={isSelected}
                     onClick={() => {

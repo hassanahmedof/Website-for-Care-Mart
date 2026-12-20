@@ -262,7 +262,7 @@ export default function App() {
     };
   }, []);
 
-  const triggerStockAlert = (msg: string) => {
+  const triggerStockAlert = useCallback((msg: string) => {
     if (stockAlertTimeoutRef.current) {
       clearTimeout(stockAlertTimeoutRef.current);
       stockAlertTimeoutRef.current = null;
@@ -272,7 +272,7 @@ export default function App() {
       setStockAlertMessage(null);
       stockAlertTimeoutRef.current = null;
     }, 5000);
-  };
+  }, []);
 
   useEffect(() => {
     const handleOnline = () => setIsOffline(false);
@@ -642,7 +642,7 @@ export default function App() {
 
     if (!result.accepted) {
       if (result.alertMessage) {
-        alert(result.alertMessage);
+        triggerStockAlert(result.alertMessage);
       }
       return false;
     }
@@ -655,7 +655,7 @@ export default function App() {
     }
     setCartItems(result.nextCart);
     return true;
-  }, [shopId]);
+  }, [shopId, triggerStockAlert]);
 
   const handleModalAddToCart = useCallback(
     (
@@ -677,6 +677,30 @@ export default function App() {
 
   const handleUpdateQuantity = useCallback((productId: string, unitName: string, delta: number) => {
     if (!shopId) return;
+    if (delta > 0) {
+      const currentCart = cartItemsRef.current;
+      const targetProd = catalogProductMap.get(productId);
+      const canonicalId = targetProd?.productId || productId;
+      const docId = targetProd?.id || productId;
+      let totalOtherUnitsBase = 0;
+      for (const entry of currentCart) {
+        if (entry.productId === productId && entry.unitName === unitName) continue;
+        if (entry.productId === docId || entry.productId === canonicalId) {
+          totalOtherUnitsBase += Number(entry.baseQuantity) || 0;
+        }
+      }
+      const curItem = currentCart.find(
+        (i) => i.productId === productId && i.unitName === unitName
+      );
+      if (curItem) {
+        const nextBase = (curItem.quantity + delta) * curItem.conversionFactor;
+        if (totalOtherUnitsBase + nextBase > curItem.maxAvailableBase) {
+          triggerStockAlert('Cannot exceed available stock.');
+          return;
+        }
+      }
+    }
+
     setCartItems((prev) => {
       const targetProd = catalogProductMap.get(productId);
       const canonicalId = targetProd?.productId || productId;
@@ -702,7 +726,6 @@ export default function App() {
             }
             const nextBase = nextQty * item.conversionFactor;
             if (delta > 0 && totalOtherUnitsBase + nextBase > item.maxAvailableBase) {
-              alert('Cannot exceed available stock.');
               return item;
             }
             didChange = true;
@@ -727,7 +750,7 @@ export default function App() {
       }
       return next;
     });
-  }, [shopId, catalogProductMap]);
+  }, [shopId, catalogProductMap, triggerStockAlert]);
 
   const handleRemoveItem = useCallback((productId: string, unitName: string) => {
     if (!shopId) return;

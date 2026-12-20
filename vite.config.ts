@@ -71,12 +71,6 @@ export default defineConfig(() => {
         output: {
           manualChunks(id) {
             if (id.includes('node_modules')) {
-              if (id.includes('@firebase/firestore') || id.includes('firebase/firestore')) {
-                return 'firebase-firestore';
-              }
-              if (id.includes('firebase')) {
-                return 'firebase-core';
-              }
               if (id.includes('lucide-react')) {
                 return 'icons';
               }
