@@ -14,7 +14,7 @@ interface ProductDetailModalProps {
     conversionFactor: number,
     unitPrice: number,
     qty: number
-  ) => void;
+  ) => boolean | void;
 }
 
 export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
@@ -147,16 +147,30 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   };
 
   const handleAdd = () => {
-    if (isOutOfStock || effectiveMax <= 0 || clampedQuantity <= 0) return;
-    onAddToCart(
+    if (
+      !product ||
+      !product.isActive ||
+      !activeUnit ||
+      isOutOfStock ||
+      effectiveMax <= 0 ||
+      clampedQuantity <= 0
+    ) {
+      setAddedFeedback(false);
+      return;
+    }
+    const accepted = onAddToCart(
       product,
       activeUnit.unitName,
       activeUnit.conversionQty,
       activeUnit.salePrice,
       clampedQuantity
     );
-    setQuantity(1);
-    setAddedFeedback(true);
+    if (accepted === true) {
+      setQuantity(1);
+      setAddedFeedback(true);
+    } else {
+      setAddedFeedback(false);
+    }
   };
 
   return (

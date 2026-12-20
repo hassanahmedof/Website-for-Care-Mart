@@ -8,6 +8,7 @@ import App, {
   areMetaSnapshotsEqual,
   buildCatalogProductMap,
 } from '../App';
+import { ProductDetailModal } from '../components/ProductDetailModal';
 import * as storefrontService from '../lib/storefrontService';
 
 describe('Cart Management & Real-time Stock Clamping', () => {
@@ -461,3 +462,129 @@ describe('App Catalog Refresh Deduplication, Map Lookup & Empty-Catalog Cart Saf
     ).toBeTruthy();
   });
 });
+
+describe('ProductDetailModal Added Feedback Validation', () => {
+  const sampleProduct: StorefrontCatalogItem = {
+    id: 'prod_qv_1',
+    ownerUid: 'shop_1',
+    productId: 'prod_qv_1',
+    name: 'Gentle Baby Lotion',
+    category: 'Baby Care',
+    brand: 'CareMart',
+    salePrice: 650,
+    currentStock: 5,
+    unit: 'Bottle',
+    baseUnit: 'Bottle',
+    packagingUnits: [],
+    image: '',
+    isActive: true,
+  };
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('shows Added and resets quantity only when onAddToCart returns true', () => {
+    const onAddAccepted = vi.fn().mockReturnValue(true);
+    render(
+      createElement(ProductDetailModal, {
+        isOpen: true,
+        product: sampleProduct,
+        existingBaseInCart: 0,
+        onClose: vi.fn(),
+        onAddToCart: onAddAccepted,
+      })
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Increase quantity/i }));
+    expect(screen.getByText('2')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Add to Cart/i }));
+
+    expect(onAddAccepted).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: /^Added$/i })).toBeTruthy();
+    expect(screen.getByText('1')).toBeTruthy();
+  });
+
+  it('does not show Added or reset quantity when onAddToCart returns false', () => {
+    const onAddRejected = vi.fn().mockReturnValue(false);
+    render(
+      createElement(ProductDetailModal, {
+        isOpen: true,
+        product: sampleProduct,
+        existingBaseInCart: 0,
+        onClose: vi.fn(),
+        onAddToCart: onAddRejected,
+      })
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Increase quantity/i }));
+    expect(screen.getByText('2')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Add to Cart/i }));
+
+    expect(onAddRejected).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: /^Added$/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /Add to Cart/i })).toBeTruthy();
+    expect(screen.getByText('2')).toBeTruthy();
+  });
+
+  it('does not show Added when onAddToCart returns undefined (void)', () => {
+    const onAddVoid = vi.fn();
+    render(
+      createElement(ProductDetailModal, {
+        isOpen: true,
+        product: sampleProduct,
+        existingBaseInCart: 0,
+        onClose: vi.fn(),
+        onAddToCart: onAddVoid,
+      })
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Add to Cart/i }));
+
+    expect(onAddVoid).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: /^Added$/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /Add to Cart/i })).toBeTruthy();
+  });
+
+  it('clears prior Added feedback if a subsequent addition attempt is rejected', () => {
+    const onAddConditional = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    render(
+      createElement(ProductDetailModal, {
+        isOpen: true,
+        product: sampleProduct,
+        existingBaseInCart: 0,
+        onClose: vi.fn(),
+        onAddToCart: onAddConditional,
+      })
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Add to Cart/i }));
+    expect(screen.getByRole('button', { name: /^Added$/i })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Added$/i }));
+    expect(onAddConditional).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', { name: /^Added$/i })).toBeNull();
+    expect(screen.getByRole('button', { name: /Add to Cart/i })).toBeTruthy();
+  });
+
+  it('never calls onAddToCart or shows Added when product is inactive or missing', () => {
+    const onAdd = vi.fn().mockReturnValue(true);
+    render(
+      createElement(ProductDetailModal, {
+        isOpen: true,
+        product: { ...sampleProduct, isActive: false },
+        existingBaseInCart: 0,
+        onClose: vi.fn(),
+        onAddToCart: onAdd,
+      })
+    );
+
+    expect(screen.getByText(/Product unavailable/i)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Added$/i })).toBeNull();
+    expect(onAdd).not.toHaveBeenCalled();
+  });
+});
+

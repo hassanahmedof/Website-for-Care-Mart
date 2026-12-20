@@ -115,6 +115,82 @@ export function buildCatalogProductMap(
   return map;
 }
 
+type AddToCartResult =
+  | { accepted: true; nextCart: CartItem[] }
+  | { accepted: false; alertMessage?: string };
+
+function computeCartAfterAdd(
+  prev: CartItem[],
+  product: StorefrontCatalogItem,
+  unitName: string,
+  conversionFactor: number,
+  unitPrice: number,
+  qty: number
+): AddToCartResult {
+  if (
+    !product ||
+    !product.isActive ||
+    !Number.isFinite(qty) ||
+    qty <= 0 ||
+    !Number.isFinite(conversionFactor) ||
+    conversionFactor <= 0
+  ) {
+    return { accepted: false };
+  }
+
+  const baseQtyNeeded = qty * conversionFactor;
+  const currentStock = Number(product.currentStock) || 0;
+  const existingIdx = prev.findIndex(
+    (i) => i.productId === product.id && i.unitName === unitName
+  );
+
+  if (existingIdx >= 0) {
+    const cur = prev[existingIdx];
+    const nextQty = cur.quantity + qty;
+    const nextBase = nextQty * conversionFactor;
+    if (nextBase > currentStock) {
+      return {
+        accepted: false,
+        alertMessage: `Cannot add more. Only ${currentStock} ${product.baseUnit || 'units'} available in stock.`,
+      };
+    }
+    const nextCart = [...prev];
+    nextCart[existingIdx] = {
+      ...cur,
+      quantity: nextQty,
+      baseQuantity: nextBase,
+    };
+    return { accepted: true, nextCart };
+  }
+
+  if (baseQtyNeeded > currentStock) {
+    return {
+      accepted: false,
+      alertMessage: `Insufficient stock. Only ${currentStock} available.`,
+    };
+  }
+
+  return {
+    accepted: true,
+    nextCart: [
+      ...prev,
+      {
+        productId: product.id,
+        productName: product.name,
+        category: product.category,
+        brand: product.brand,
+        unitName,
+        conversionFactor,
+        unitPrice,
+        quantity: qty,
+        baseQuantity: baseQtyNeeded,
+        maxAvailableBase: currentStock,
+        image: product.image,
+      },
+    ],
+  };
+}
+
 export default function App() {
   const [shopId, setShopId] = useState<string | null>(null);
   const [meta, setMeta] = useState<StorefrontMeta | null>(null);
@@ -153,6 +229,11 @@ export default function App() {
     items: StorefrontCatalogItem[];
   } | null>(null);
   const quotaCooldownUntilRef = useRef(0);
+  const cartItemsRef = useRef<CartItem[]>(cartItems);
+
+  useEffect(() => {
+    cartItemsRef.current = cartItems;
+  }, [cartItems]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -530,63 +611,32 @@ export default function App() {
     conversionFactor: number,
     unitPrice: number,
     qty: number
-  ) => {
-    if (!shopId) return;
-    const baseQtyNeeded = qty * conversionFactor;
-    const currentStock = Number(product.currentStock) || 0;
+  ): boolean => {
+    if (!shopId) return false;
+    const result = computeCartAfterAdd(
+      cartItemsRef.current,
+      product,
+      unitName,
+      conversionFactor,
+      unitPrice,
+      qty
+    );
 
-    setCartItems((prev) => {
-      const existingIdx = prev.findIndex(
-        (i) => i.productId === product.id && i.unitName === unitName
-      );
-
-      let next: CartItem[];
-      if (existingIdx >= 0) {
-        const cur = prev[existingIdx];
-        const nextQty = cur.quantity + qty;
-        const nextBase = nextQty * conversionFactor;
-        if (nextBase > currentStock) {
-          alert(
-            `Cannot add more. Only ${currentStock} ${product.baseUnit || 'units'} available in stock.`
-          );
-          return prev;
-        }
-        next = [...prev];
-        next[existingIdx] = {
-          ...cur,
-          quantity: nextQty,
-          baseQuantity: nextBase,
-        };
-      } else {
-        if (baseQtyNeeded > currentStock) {
-          alert(`Insufficient stock. Only ${currentStock} available.`);
-          return prev;
-        }
-        next = [
-          ...prev,
-          {
-            productId: product.id,
-            productName: product.name,
-            category: product.category,
-            brand: product.brand,
-            unitName,
-            conversionFactor,
-            unitPrice,
-            quantity: qty,
-            baseQuantity: baseQtyNeeded,
-            maxAvailableBase: currentStock,
-            image: product.image,
-          },
-        ];
+    if (!result.accepted) {
+      if (result.alertMessage) {
+        alert(result.alertMessage);
       }
+      return false;
+    }
 
-      try {
-        localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
+    cartItemsRef.current = result.nextCart;
+    try {
+      localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(result.nextCart));
+    } catch {
+      // ignore
+    }
+    setCartItems(result.nextCart);
+    return true;
   }, [shopId]);
 
   const handleModalAddToCart = useCallback(
@@ -596,13 +646,13 @@ export default function App() {
       conversionFactor: number,
       unitPrice: number,
       qty: number
-    ) => {
+    ): boolean => {
       const latest =
         catalogProductMap.get(product.id) ||
         catalogProductMap.get(product.productId) ||
         null;
-      if (!latest || !latest.isActive) return;
-      handleAddToCart(latest, unitName, conversionFactor, unitPrice, qty);
+      if (!latest || !latest.isActive) return false;
+      return handleAddToCart(latest, unitName, conversionFactor, unitPrice, qty);
     },
     [catalogProductMap, handleAddToCart]
   );
