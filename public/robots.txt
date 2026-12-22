@@ -18,3 +18,6 @@ Allow: /
 
 User-agent: PerplexityBot
 Allow: /
+
+# TODO: Derived from firebase.json hosting.site "caremart-storefront". Update if a custom production domain is attached.
+Sitemap: https://caremart-storefront.web.app/sitemap.xml

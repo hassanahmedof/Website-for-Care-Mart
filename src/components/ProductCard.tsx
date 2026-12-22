@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo, memo } from 'react';
 import { Package, Plus, Check, Minus } from 'lucide-react';
 import type { StorefrontCatalogItem, StorefrontPackagingOption } from '../types/storefront';
+import { buildProductImageAlt } from '../lib/productImageAlt';
 
 export interface ProductUnitOption {
   unitName: string;
@@ -132,7 +133,7 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
   };
 
   const metaParts = [product.brand, product.category].filter(Boolean);
-  const imageAlt = product.brand ? `${product.name} by ${product.brand}` : product.name;
+  const imageAlt = buildProductImageAlt(product);
 
   return (
     <article
@@ -153,7 +154,10 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
               <img
                 src={product.image}
                 alt={imageAlt}
+                width={600}
+                height={600}
                 loading={isAboveFold ? 'eager' : 'lazy'}
+                fetchPriority={isAboveFold ? 'high' : undefined}
                 decoding="async"
                 referrerPolicy="no-referrer"
                 onError={() => setImgFailed(true)}
@@ -174,7 +178,10 @@ const ProductCardComponent: React.FC<ProductCardProps> = ({
           <img
             src={product.image}
             alt={imageAlt}
+            width={600}
+            height={600}
             loading={isAboveFold ? 'eager' : 'lazy'}
+            fetchPriority={isAboveFold ? 'high' : undefined}
             decoding="async"
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}

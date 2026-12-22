@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { X, Package, Plus, Minus, Check } from 'lucide-react';
 import type { StorefrontCatalogItem } from '../types/storefront';
 import { buildProductUnitsList } from './ProductCard';
+import { buildProductImageAlt } from '../lib/productImageAlt';
 
 interface ProductDetailModalProps {
   isOpen: boolean;
@@ -143,7 +144,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
     effectiveMax > 0 ? Math.min(Math.max(1, quantity), effectiveMax) : 0;
 
   const metaParts = [product.brand, product.category].filter(Boolean);
-  const imageAlt = product.brand ? `${product.name} by ${product.brand}` : product.name;
+  const imageAlt = buildProductImageAlt(product);
 
   const handleSelectUnit = (idx: number) => {
     clearAddedTimer();
@@ -226,6 +227,9 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               <img
                 src={product.image}
                 alt={imageAlt}
+                width={1200}
+                height={1200}
+                fetchPriority="high"
                 decoding="async"
                 referrerPolicy="no-referrer"
                 onError={() => setImgFailed(true)}
