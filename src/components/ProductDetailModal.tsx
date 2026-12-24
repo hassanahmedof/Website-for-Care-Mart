@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { X, Package, Plus, Minus, Check } from 'lucide-react';
+import { X, Package, Plus, Minus, Check, Share2 } from 'lucide-react';
 import type { StorefrontCatalogItem } from '../types/storefront';
 import { buildProductUnitsList } from './ProductCard';
 import { buildProductImageAlt } from '../lib/productImageAlt';
@@ -29,7 +29,9 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   const [quantity, setQuantity] = useState(1);
   const [imgFailed, setImgFailed] = useState(false);
   const [addedFeedback, setAddedFeedback] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const addedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const clearAddedTimer = () => {
     if (addedTimerRef.current) {
@@ -38,20 +40,30 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
     }
   };
 
+  const clearCopiedTimer = () => {
+    if (copiedTimerRef.current) {
+      clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+  };
+
   const productId = product?.id ?? null;
 
   useEffect(() => {
     return () => {
       clearAddedTimer();
+      clearCopiedTimer();
     };
   }, []);
 
   useEffect(() => {
     clearAddedTimer();
+    clearCopiedTimer();
     setSelectedUnitIdx(0);
     setQuantity(1);
     setImgFailed(false);
     setAddedFeedback(false);
+    setCopiedLink(false);
   }, [productId, isOpen]);
 
   useEffect(() => {
@@ -194,7 +206,51 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
         addedTimerRef.current = null;
       }, 1200);
     } else {
+      clearAddedTimer();
       setAddedFeedback(false);
+    }
+  };
+
+  const handleCopyProductLink = async () => {
+    if (typeof window === 'undefined') return;
+    const key = product.productId || product.id;
+    const url = new URL(window.location.href);
+    url.searchParams.set('product', key);
+    const shareUrl = url.toString();
+
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied) {
+      try {
+        const temp = document.createElement('textarea');
+        temp.value = shareUrl;
+        temp.setAttribute('readonly', '');
+        temp.style.position = 'fixed';
+        temp.style.opacity = '0';
+        document.body.appendChild(temp);
+        temp.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(temp);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      clearCopiedTimer();
+      setCopiedLink(true);
+      copiedTimerRef.current = setTimeout(() => {
+        setCopiedLink(false);
+        copiedTimerRef.current = null;
+      }, 1600);
     }
   };
 
@@ -281,6 +337,27 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                     {safeExistingBase} {baseUnitLabel} in bag
                   </span>
                 )}
+                <button
+                  type="button"
+                  onClick={handleCopyProductLink}
+                  className={`ml-auto inline-flex items-center gap-1 min-h-[28px] px-2.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                    copiedLink
+                      ? 'bg-[#E6F4EC] border-[#1E7E4E]/30 text-[#1E7E4E]'
+                      : 'bg-white border-[#EFE7E2] text-[#6B6862] hover:text-[#43423E] hover:bg-[#FFF7F4]'
+                  }`}
+                >
+                  {copiedLink ? (
+                    <>
+                      <Check className="w-3 h-3 stroke-[2.5]" />
+                      <span>Link copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Share2 className="w-3 h-3" />
+                      <span>Copy link</span>
+                    </>
+                  )}
+                </button>
               </div>
 
               {/* Selected unit price */}

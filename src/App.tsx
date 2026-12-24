@@ -16,6 +16,7 @@ import {
   CatalogFetchError,
   submitCheckoutOrder,
 } from './lib/storefrontService';
+import { buildValidatedReorderCart } from './lib/reorder';
 import type {
   StorefrontCatalogItem,
   StorefrontMeta,
@@ -240,6 +241,7 @@ export default function App() {
     items: StorefrontCatalogItem[];
   } | null>(null);
   const quotaCooldownUntilRef = useRef(0);
+  const hasAppliedDeepLinkRef = useRef(false);
   const cartItemsRef = useRef<CartItem[]>(cartItems);
 
   useEffect(() => {
@@ -585,13 +587,43 @@ export default function App() {
     setConfirmedOrder(null);
   }, []);
 
-  const handleSelectProduct = useCallback((product: StorefrontCatalogItem) => {
-    setSelectedProduct(product);
+  const updateProductUrlParam = useCallback((productKey: string | null) => {
+    if (typeof window === 'undefined' || !window.history?.replaceState) return;
+    const url = new URL(window.location.href);
+    if (productKey) {
+      url.searchParams.set('product', productKey);
+    } else {
+      url.searchParams.delete('product');
+    }
+    const nextUrl = `${url.pathname}${url.search}${url.hash}`;
+    window.history.replaceState(null, '', nextUrl);
   }, []);
+
+  useEffect(() => {
+    if (!hasLoadedCatalog || hasAppliedDeepLinkRef.current || typeof window === 'undefined') return;
+    hasAppliedDeepLinkRef.current = true;
+    const productParam = new URLSearchParams(window.location.search).get('product')?.trim();
+    if (!productParam) return;
+    const matched = catalog.find(
+      (p) => p.isActive && (p.id === productParam || p.productId === productParam)
+    );
+    if (matched) {
+      setSelectedProduct(matched);
+    }
+  }, [hasLoadedCatalog, catalog]);
+
+  const handleSelectProduct = useCallback(
+    (product: StorefrontCatalogItem) => {
+      setSelectedProduct(product);
+      updateProductUrlParam(product.productId || product.id);
+    },
+    [updateProductUrlParam]
+  );
 
   const handleCloseProductModal = useCallback(() => {
     setSelectedProduct(null);
-  }, []);
+    updateProductUrlParam(null);
+  }, [updateProductUrlParam]);
 
   const resolvedSelectedProduct = useMemo(() => {
     if (!selectedProduct) return null;
@@ -813,16 +845,49 @@ export default function App() {
     });
   };
 
-  const handleReorder = useCallback((itemsToReorder: CartItem[]) => {
-    if (!shopId) return;
-    setCartItems(itemsToReorder);
-    try {
-      localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(itemsToReorder));
-    } catch {
-      // ignore
-    }
-    setIsCartOpen(true);
-  }, [shopId]);
+  const handleReorder = useCallback(
+    (itemsToReorder: CartItem[]) => {
+      if (!shopId) return;
+      const { items, skippedCount, adjustedCount, repricedCount } =
+        buildValidatedReorderCart(itemsToReorder, catalogProductMap);
+
+      if (items.length === 0) {
+        triggerStockAlert(
+          'Sorry, none of the items from that order are currently available in stock.'
+        );
+        return;
+      }
+
+      cartItemsRef.current = items;
+      setCartItems(items);
+      try {
+        localStorage.setItem(`caremart_cart_${shopId}`, JSON.stringify(items));
+      } catch {
+        // ignore
+      }
+
+      const notices: string[] = [];
+      if (skippedCount > 0) {
+        notices.push(
+          `${skippedCount} unavailable ${skippedCount === 1 ? 'item was' : 'items were'} skipped`
+        );
+      }
+      if (adjustedCount > 0) {
+        notices.push(
+          `${adjustedCount} ${adjustedCount === 1 ? 'item quantity was' : 'item quantities were'} adjusted to live stock`
+        );
+      }
+      if (repricedCount > 0) {
+        notices.push('current live prices were applied');
+      }
+      if (notices.length > 0) {
+        triggerStockAlert(`Reorder updated: ${notices.join(', ')}.`);
+      }
+
+      setIsCartOpen(true);
+    },
+    [shopId, catalogProductMap, triggerStockAlert]
+  );
 
   const totalCartCount = cartItems.reduce((sum, i) => sum + i.quantity, 0);
   const totalCartSubtotal = cartItems.reduce((sum, i) => sum + i.quantity * i.unitPrice, 0);
@@ -1060,7 +1125,7 @@ export default function App() {
               className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#C93B2C] hover:underline cursor-pointer pt-1"
             >
               <Package className="w-3.5 h-3.5" />
-              <span>Track Orders &amp; View History</span>
+              <span>Recent Orders &amp; Reorder</span>
             </button>
           </div>
 

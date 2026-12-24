@@ -61,26 +61,64 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [address, setAddress] = useState('');
   const [notes, setNotes] = useState('');
   const [savedAddresses, setSavedAddresses] = useState<string[]>([]);
+  const [hasSavedProfile, setHasSavedProfile] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (!shopId || !isOpen) return;
+    let foundSaved = false;
     try {
+      const savedProfileRaw = localStorage.getItem(`caremart_customer_profile_${shopId}`);
+      if (savedProfileRaw) {
+        const profile = JSON.parse(savedProfileRaw);
+        if (profile && typeof profile === 'object') {
+          if (typeof profile.name === 'string' && profile.name.trim()) {
+            foundSaved = true;
+            setName((prev) => prev || profile.name.trim());
+          }
+          if (typeof profile.phone === 'string' && profile.phone.trim()) {
+            foundSaved = true;
+            setPhone((prev) => prev || profile.phone.trim());
+          }
+          if (typeof profile.address === 'string' && profile.address.trim()) {
+            foundSaved = true;
+            setAddress((prev) => prev || profile.address.trim());
+          }
+        }
+      }
       const saved = localStorage.getItem(`caremart_saved_addresses_${shopId}`);
       if (saved) {
         const parsed = JSON.parse(saved);
         if (Array.isArray(parsed)) {
           setSavedAddresses(parsed);
-          if (parsed.length > 0 && !address) {
-            setAddress(parsed[0]);
+          if (parsed.length > 0) {
+            foundSaved = true;
+            setAddress((prev) => prev || String(parsed[0] || ''));
           }
         }
       }
     } catch {
       // ignore
     }
+    setHasSavedProfile(foundSaved);
   }, [shopId, isOpen]);
+
+  const handleClearSavedDetails = () => {
+    if (shopId) {
+      try {
+        localStorage.removeItem(`caremart_customer_profile_${shopId}`);
+        localStorage.removeItem(`caremart_saved_addresses_${shopId}`);
+      } catch {
+        // ignore
+      }
+    }
+    setSavedAddresses([]);
+    setHasSavedProfile(false);
+    setName('');
+    setPhone('');
+    setAddress('');
+  };
 
   if (!isOpen) return null;
 
@@ -112,12 +150,22 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       return;
     }
 
-    // Save address to saved addresses in localStorage
+    // Save customer details and recent addresses locally for faster repeat checkout
     if (shopId) {
       try {
+        localStorage.setItem(
+          `caremart_customer_profile_${shopId}`,
+          JSON.stringify({
+            name: cleanName,
+            phone: cleanPhone,
+            address: cleanAddress,
+          })
+        );
         const current = new Set([cleanAddress, ...savedAddresses]);
         const updated = Array.from(current).slice(0, 5);
         localStorage.setItem(`caremart_saved_addresses_${shopId}`, JSON.stringify(updated));
+        setSavedAddresses(updated);
+        setHasSavedProfile(true);
       } catch {
         // ignore
       }
@@ -171,6 +219,22 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             <div className="bg-[#FFF0EE] border border-[#C93B2C]/30 text-[#99261A] px-4 py-3 rounded-xl text-sm flex items-start gap-2.5">
               <AlertCircle className="w-5 h-5 text-[#C93B2C] shrink-0 mt-0.5" />
               <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {hasSavedProfile && (
+            <div className="flex items-center justify-between gap-2 bg-[#FFF7F4] border border-[#EFE7E2] rounded-xl px-3.5 py-2 text-[11px] text-[#6B6862]">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[#43423E]">
+                <Bookmark className="w-3.5 h-3.5 text-[#F46353] shrink-0" />
+                <span>Saved details filled from this device</span>
+              </span>
+              <button
+                type="button"
+                onClick={handleClearSavedDetails}
+                className="font-semibold text-[#C93B2C] hover:underline shrink-0 cursor-pointer"
+              >
+                Clear
+              </button>
             </div>
           )}
 

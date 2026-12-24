@@ -1,6 +1,7 @@
 import React from 'react';
-import { CheckCircle2, ArrowRight, Phone } from 'lucide-react';
+import { CheckCircle2, ArrowRight, Phone, MessageCircle } from 'lucide-react';
 import type { StorefrontMeta } from '../types/storefront';
+import { buildWhatsAppHref } from '../lib/whatsapp';
 
 interface OrderConfirmationModalProps {
   isOpen: boolean;
@@ -18,6 +19,12 @@ export const OrderConfirmationModal: React.FC<OrderConfirmationModalProps> = ({
   onClose,
 }) => {
   if (!isOpen) return null;
+
+  const storeName = meta?.shopName || 'Hifazat Kids & Hygiene Care';
+  const waHref = buildWhatsAppHref(
+    meta?.phone,
+    `Assalam-o-Alaikum, I just placed order ${orderNumber} (Total Rs. ${totalAmount.toLocaleString()}) on ${storeName}. Please confirm dispatch.`
+  );
 
   return (
     <div
@@ -71,17 +78,31 @@ export const OrderConfirmationModal: React.FC<OrderConfirmationModalProps> = ({
         </div>
 
         <p className="text-xs text-[#6B6862] leading-relaxed">
-          {meta?.shopName || 'Hifazat Kids & Hygiene Care'} will call or WhatsApp you shortly to confirm your order before dispatch.
+          {storeName} will call or WhatsApp you shortly to confirm your order before dispatch.
         </p>
 
-        <button
-          type="button"
-          onClick={onClose}
-          className="w-full min-h-[46px] bg-[#43423E] hover:bg-[#2E2D2A] text-white font-semibold py-3 px-4 rounded-xl flex items-center justify-center gap-2 transition-colors cursor-pointer"
-        >
-          <span>Continue Shopping</span>
-          <ArrowRight className="w-4 h-4" />
-        </button>
+        <div className="space-y-2.5">
+          {waHref && (
+            <a
+              href={waHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="w-full min-h-[44px] bg-[#1E7E4E] hover:bg-[#18683E] text-white font-semibold py-2.5 px-4 rounded-xl flex items-center justify-center gap-2 transition-colors text-sm"
+            >
+              <MessageCircle className="w-4 h-4" />
+              <span>Confirm or Ask on WhatsApp</span>
+            </a>
+          )}
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="w-full min-h-[46px] bg-[#43423E] hover:bg-[#2E2D2A] text-white font-semibold py-3 px-4 rounded-xl flex items-center justify-center gap-2 transition-colors cursor-pointer"
+          >
+            <span>Continue Shopping</span>
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        </div>
       </div>
     </div>
   );
