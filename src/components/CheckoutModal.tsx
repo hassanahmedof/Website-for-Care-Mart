@@ -62,6 +62,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [notes, setNotes] = useState('');
   const [savedAddresses, setSavedAddresses] = useState<string[]>([]);
   const [hasSavedProfile, setHasSavedProfile] = useState(false);
+  const [rememberDetails, setRememberDetails] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -150,8 +151,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       return;
     }
 
-    // Save customer details and recent addresses locally for faster repeat checkout
-    if (shopId) {
+    // Only save a reusable profile after a successful order and explicit consent.
+    const saveProfile = () => {
+      if (!shopId || !rememberDetails) return;
       try {
         localStorage.setItem(
           `caremart_customer_profile_${shopId}`,
@@ -169,7 +171,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       } catch {
         // ignore
       }
-    }
+    };
 
     setIsSubmitting(true);
     try {
@@ -182,6 +184,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         },
         deliveryFee
       );
+      saveProfile();
+      setRememberDetails(false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to submit order. Please try again.');
       setIsSubmitting(false);
@@ -335,6 +339,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </div>
             </div>
           </div>
+
+          <label className="flex items-center gap-2 text-xs text-[#43423E]">
+            <input type="checkbox" checked={rememberDetails} onChange={(e) => setRememberDetails(e.target.checked)} disabled={isSubmitting} />
+            Save details on this device for future checkout
+          </label>
 
           <div className="bg-[#FFF7F4] border border-[#EFE7E2] rounded-2xl p-4 space-y-2 text-sm">
             <h4 className="font-display font-bold text-[#43423E] text-xs mb-1.5">Order Summary</h4>
