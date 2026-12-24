@@ -51,6 +51,7 @@ interface IndexedProduct {
   normCategory: string;
   combined: string;
   inStock: boolean;
+  stockQty: number;
   basePrice: number;
 }
 
@@ -419,6 +420,9 @@ const ProductGridComponent: React.FC<ProductGridProps> = ({
         `${p.unit || ''} ${p.baseUnit || ''} ${pkgUnits}`
       );
       const combined = `${normName} ${normBrand} ${normCategory} ${normUnits}`.trim();
+      const stockQty = Number.isFinite(Number(p.currentStock))
+        ? Math.max(0, Number(p.currentStock))
+        : 0;
       active.push({
         product: p,
         normName,
@@ -426,7 +430,8 @@ const ProductGridComponent: React.FC<ProductGridProps> = ({
         normBrand,
         normCategory,
         combined,
-        inStock: (Number(p.currentStock) || 0) > 0,
+        inStock: stockQty > 0,
+        stockQty,
         basePrice: Number(p.salePrice) || 0,
       });
     }
@@ -537,12 +542,12 @@ const ProductGridComponent: React.FC<ProductGridProps> = ({
         if (a.basePrice !== b.basePrice) return a.basePrice - b.basePrice;
       } else if (sortBy === 'price-high') {
         if (a.basePrice !== b.basePrice) return b.basePrice - a.basePrice;
-      } else if (sortBy === 'stock-first') {
-        if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
       }
 
-      // Default / featured ranking: in-stock first, then alphabetical
+      // Default / featured and stock-first ranking (and tie-breaker for price sorts):
+      // in-stock first, then stock quantity descending, then alphabetical
       if (a.inStock !== b.inStock) return a.inStock ? -1 : 1;
+      if (b.stockQty !== a.stockQty) return b.stockQty - a.stockQty;
       return a.normName.localeCompare(b.normName);
     });
 
