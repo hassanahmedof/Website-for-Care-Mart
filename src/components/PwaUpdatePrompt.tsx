@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { RefreshCw, X } from 'lucide-react';
+import { RefreshCw, Check, X } from 'lucide-react';
 
 const UPDATE_RECOVERY_TIMEOUT_MS = 10_000;
+const RELOAD_DELAY_MS = 600;
 
 interface PwaUpdatePromptProps {
   isOffline: boolean;
@@ -15,14 +16,17 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
   const [waitingWorker, setWaitingWorker] = useState<ServiceWorker | null>(null);
   const [isDismissed, setIsDismissed] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
+  const [isUpdated, setIsUpdated] = useState(false);
 
   const userApprovedReloadRef = useRef(false);
   const pendingReloadRef = useRef(false);
   const reloadingRef = useRef(false);
+  const isMountedRef = useRef(true);
   const isBlockedRef = useRef(isBlocked);
   const isOfflineRef = useRef(isOffline);
   const isDismissedRef = useRef(isDismissed);
   const recoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const waitingWorkerRef = useRef<ServiceWorker | null>(null);
   const waitingStateListenerRef = useRef<(() => void) | null>(null);
 
@@ -37,6 +41,13 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
     }
   };
 
+  const clearReloadTimer = () => {
+    if (reloadTimerRef.current) {
+      clearTimeout(reloadTimerRef.current);
+      reloadTimerRef.current = null;
+    }
+  };
+
   const detachWaitingStateListener = () => {
     if (waitingWorkerRef.current && waitingStateListenerRef.current) {
       waitingWorkerRef.current.removeEventListener(
@@ -48,13 +59,57 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
     waitingStateListenerRef.current = null;
   };
 
+  const triggerReload = () => {
+    clearRecoveryTimer();
+    detachWaitingStateListener();
+    if (reloadingRef.current) return;
+
+    if (isBlockedRef.current || isOfflineRef.current || isDismissedRef.current) {
+      pendingReloadRef.current = true;
+      if (isMountedRef.current) {
+        setIsUpdating(false);
+        setIsUpdated(false);
+        setWaitingWorker(null);
+      }
+      return;
+    }
+
+    pendingReloadRef.current = false;
+    reloadingRef.current = true;
+    if (isMountedRef.current) {
+      setIsUpdating(false);
+      setIsUpdated(true);
+    }
+
+    clearReloadTimer();
+    reloadTimerRef.current = setTimeout(() => {
+      reloadTimerRef.current = null;
+      if (isBlockedRef.current || isOfflineRef.current || isDismissedRef.current) {
+        reloadingRef.current = false;
+        pendingReloadRef.current = true;
+        if (isMountedRef.current) {
+          setIsUpdated(false);
+          setWaitingWorker(null);
+        }
+        return;
+      }
+      window.location.reload();
+    }, RELOAD_DELAY_MS);
+  };
+
   useEffect(() => {
+    isMountedRef.current = true;
     if (
       typeof window === 'undefined' ||
       typeof navigator === 'undefined' ||
       !('serviceWorker' in navigator)
     ) {
-      return;
+      return () => {
+        isMountedRef.current = false;
+        clearRecoveryTimer();
+        clearReloadTimer();
+        detachWaitingStateListener();
+      };
     }
 
     let isMounted = true;
@@ -62,7 +117,7 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
     let trackedInstalling: ServiceWorker | null = null;
 
     const exposeWaitingWorker = (worker: ServiceWorker | null) => {
-      if (!isMounted || !worker) return;
+      if (!isMounted || !worker || reloadingRef.current) return;
       setWaitingWorker(worker);
       setIsDismissed(false);
     };
@@ -95,13 +150,13 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
         pendingReloadRef.current = true;
         if (isMounted) {
           setIsUpdating(false);
+          setIsUpdated(false);
+          setWaitingWorker(null);
         }
         return;
       }
 
-      pendingReloadRef.current = false;
-      reloadingRef.current = true;
-      window.location.reload();
+      triggerReload();
     };
 
     navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
@@ -125,7 +180,9 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
 
     return () => {
       isMounted = false;
+      isMountedRef.current = false;
       clearRecoveryTimer();
+      clearReloadTimer();
       detachWaitingStateListener();
       navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
       activeRegistration?.removeEventListener('updatefound', handleUpdateFound);
@@ -142,36 +199,42 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
       !isDismissed &&
       !reloadingRef.current
     ) {
-      clearRecoveryTimer();
-      pendingReloadRef.current = false;
-      reloadingRef.current = true;
-      window.location.reload();
+      triggerReload();
     }
   }, [isBlocked, isOffline, isDismissed]);
 
   const handleRefresh = () => {
-    if (!waitingWorker || isOfflineRef.current || isBlockedRef.current || isUpdating || reloadingRef.current) {
+    if (!waitingWorker || isOfflineRef.current || isBlockedRef.current || isUpdating || isUpdated || reloadingRef.current) {
       return;
     }
 
     clearRecoveryTimer();
     detachWaitingStateListener();
     setIsUpdating(true);
+    setIsUpdated(false);
     userApprovedReloadRef.current = true;
     pendingReloadRef.current = false;
 
-    const resetUpdatingState = () => {
+    const resetUpdatingState = (clearStaleWorker: boolean) => {
       clearRecoveryTimer();
       detachWaitingStateListener();
-      if (reloadingRef.current || pendingReloadRef.current) return;
+      if (reloadingRef.current || pendingReloadRef.current || !isMountedRef.current) return;
       userApprovedReloadRef.current = false;
       setIsUpdating(false);
+      if (clearStaleWorker) {
+        setIsUpdated(false);
+        setWaitingWorker(null);
+      }
     };
 
     if (typeof waitingWorker.addEventListener === 'function') {
       const handleWaitingStateChange = () => {
-        if (waitingWorker.state === 'redundant') {
-          resetUpdatingState();
+        if (waitingWorker.state === 'activated') {
+          if (userApprovedReloadRef.current) {
+            triggerReload();
+          }
+        } else if (waitingWorker.state === 'redundant') {
+          resetUpdatingState(true);
         }
       };
       waitingWorkerRef.current = waitingWorker;
@@ -180,26 +243,47 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
     }
 
     recoveryTimerRef.current = setTimeout(() => {
-      resetUpdatingState();
+      clearRecoveryTimer();
+      detachWaitingStateListener();
+      if (reloadingRef.current || pendingReloadRef.current) return;
+
+      if (
+        typeof navigator !== 'undefined' &&
+        'serviceWorker' in navigator &&
+        typeof navigator.serviceWorker.getRegistration === 'function'
+      ) {
+        navigator.serviceWorker
+          .getRegistration('/')
+          .then((reg) => {
+            resetUpdatingState(!reg?.waiting);
+          })
+          .catch(() => {
+            resetUpdatingState(false);
+          });
+      } else {
+        resetUpdatingState(false);
+      }
     }, UPDATE_RECOVERY_TIMEOUT_MS);
 
     try {
       waitingWorker.postMessage({ type: 'SKIP_WAITING' });
     } catch {
-      resetUpdatingState();
+      resetUpdatingState(false);
     }
   };
 
   const handleDismiss = () => {
     clearRecoveryTimer();
+    clearReloadTimer();
     detachWaitingStateListener();
     userApprovedReloadRef.current = false;
     pendingReloadRef.current = false;
     setIsUpdating(false);
+    setIsUpdated(false);
     setIsDismissed(true);
   };
 
-  if (!waitingWorker || isDismissed || isOffline || isBlocked) {
+  if ((!waitingWorker && !isUpdated) || isDismissed || isOffline || isBlocked) {
     return null;
   }
 
@@ -209,28 +293,37 @@ export const PwaUpdatePrompt: React.FC<PwaUpdatePromptProps> = ({
       aria-live="polite"
       className="fixed bottom-4 left-4 right-4 sm:right-auto z-40 max-w-sm flex items-center justify-between gap-3 rounded-xl bg-[#43423E] px-3.5 py-2.5 text-xs text-white shadow-xl border border-white/10"
     >
-      <span className="font-medium leading-snug">
-        A new version is available.
-      </span>
-      <div className="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={handleRefresh}
-          disabled={isUpdating}
-          className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg bg-[#C93B2C] hover:bg-[#B03022] active:bg-[#99261A] disabled:opacity-60 text-white font-semibold transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-1 focus-visible:ring-offset-[#43423E]"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${isUpdating ? 'animate-spin' : ''}`} />
-          <span>{isUpdating ? 'Updating…' : 'Refresh'}</span>
-        </button>
-        <button
-          type="button"
-          onClick={handleDismiss}
-          aria-label="Dismiss update notification"
-          className="w-8 h-8 flex items-center justify-center rounded-lg text-white/75 hover:text-white hover:bg-white/10 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-white"
-        >
-          <X className="w-4 h-4" />
-        </button>
-      </div>
+      {isUpdated ? (
+        <span className="inline-flex items-center gap-2 font-medium leading-snug">
+          <Check className="w-4 h-4 text-[#4ADE80] shrink-0" />
+          <span>Updated! Reloading…</span>
+        </span>
+      ) : (
+        <>
+          <span className="font-medium leading-snug">
+            A new version is available.
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleRefresh}
+              disabled={isUpdating}
+              className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg bg-[#C93B2C] hover:bg-[#B03022] active:bg-[#99261A] disabled:opacity-60 text-white font-semibold transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-white focus-visible:ring-offset-1 focus-visible:ring-offset-[#43423E]"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isUpdating ? 'animate-spin' : ''}`} />
+              <span>{isUpdating ? 'Updating…' : 'Refresh'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDismiss}
+              aria-label="Dismiss update notification"
+              className="w-8 h-8 flex items-center justify-center rounded-lg text-white/75 hover:text-white hover:bg-white/10 transition-colors cursor-pointer focus:outline-hidden focus-visible:ring-2 focus-visible:ring-white"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 };
