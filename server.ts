@@ -792,7 +792,10 @@ export function createCheckoutApp() {
     }
 
     const cust = customer as CheckoutCustomerInput | undefined;
-    if (!cust || typeof cust !== 'object') {
+    if (!cust || typeof cust !== 'object' || Array.isArray(cust) ||
+      typeof cust.name !== 'string' || typeof cust.phone !== 'string' ||
+      typeof cust.address !== 'string' ||
+      (cust.notes !== undefined && typeof cust.notes !== 'string')) {
       res.status(400).json({ error: 'Customer details are required.' });
       return;
     }
@@ -829,7 +832,7 @@ export function createCheckoutApp() {
     }
 
     for (const item of cartItems) {
-      if (!item.productId || typeof item.productId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(item.productId)) {
+      if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.productId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(item.productId)) {
         res.status(400).json({ error: 'Each line item must have a valid productId.' });
         return;
       }
