@@ -201,7 +201,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       aria-modal="true"
       aria-label="Cash on Delivery Checkout"
     >
-      <div className="fixed inset-0 bg-[#43423E]/60 transition-opacity" onClick={onClose} />
+      <div className="fixed inset-0 bg-[#43423E]/60 transition-opacity" onClick={() => { if (!isSubmitting) onClose(); }} />
 
       <div className="relative bg-white rounded-3xl max-w-lg w-full shadow-2xl border border-[#EFE7E2] overflow-hidden z-10 my-auto">
         <div className="px-6 py-5 bg-[#43423E] text-white flex items-center justify-between">
