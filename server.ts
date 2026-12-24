@@ -810,8 +810,9 @@ export function createCheckoutApp() {
       return;
     }
 
-    if (!/^[0-9+\-() ]{7,24}$/.test(phone)) {
-      res.status(400).json({ error: 'Please enter a valid phone or WhatsApp number (7-24 digits).' });
+    const phoneDigits = phone.replace(/\D/g, '');
+    if (!/^[0-9+\-() ]{7,24}$/.test(phone) || phoneDigits.length < 11 || phoneDigits.length > 15) {
+      res.status(400).json({ error: 'Please enter a valid phone or WhatsApp number (11-15 digits).' });
       return;
     }
 

@@ -67,6 +67,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
+    setRememberDetails(false);
     if (!shopId || !isOpen) return;
     let foundSaved = false;
     try {
@@ -141,8 +142,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
 
     const phoneRegex = /^[0-9+\-() ]{7,24}$/;
-    if (!phoneRegex.test(cleanPhone)) {
-      setErrorMsg('Please enter a valid phone or WhatsApp number (10–15 digits).');
+    const phoneDigits = cleanPhone.replace(/\D/g, '');
+    if (!phoneRegex.test(cleanPhone) || phoneDigits.length < 11 || phoneDigits.length > 15) {
+      setErrorMsg('Please enter a valid phone or WhatsApp number (11–15 digits).');
       return;
     }
 

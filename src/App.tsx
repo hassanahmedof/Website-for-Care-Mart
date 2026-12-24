@@ -832,7 +832,6 @@ export default function App() {
         date: new Date().toISOString(),
         items: [...cartItems],
         totalAmount: result.totalAmount,
-        customer,
         status: 'Order Placed' as const,
       };
       localStorage.setItem(`caremart_orders_${shopId}`, JSON.stringify([newOrder, ...existingOrders].slice(0, 10)));
