@@ -858,6 +858,12 @@ export default function App() {
         return;
       }
 
+      if (cartItemsRef.current.length > 0 && !window.confirm(
+        'Replace your current cart with the available items from this previous order?'
+      )) {
+        return;
+      }
+
       cartItemsRef.current = items;
       setCartItems(items);
       try {
