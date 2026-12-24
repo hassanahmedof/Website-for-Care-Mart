@@ -3,10 +3,12 @@ import { X, Package, Plus, Minus, Check, Share2 } from 'lucide-react';
 import type { StorefrontCatalogItem } from '../types/storefront';
 import { buildProductUnitsList } from './ProductCard';
 import { buildProductImageAlt } from '../lib/productImageAlt';
+import { buildProductSlug } from '../lib/productSlug';
 
 interface ProductDetailModalProps {
   isOpen: boolean;
   product: StorefrontCatalogItem | null;
+  shareSlug?: string;
   existingBaseInCart: number;
   onClose: () => void;
   onAddToCart: (
@@ -21,6 +23,7 @@ interface ProductDetailModalProps {
 export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   isOpen,
   product,
+  shareSlug,
   existingBaseInCart,
   onClose,
   onAddToCart,
@@ -213,7 +216,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
 
   const handleCopyProductLink = async () => {
     if (typeof window === 'undefined') return;
-    const key = product.productId || product.id;
+    const key = shareSlug || buildProductSlug(product);
     const url = new URL(window.location.href);
     url.searchParams.set('product', key);
     const shareUrl = url.toString();

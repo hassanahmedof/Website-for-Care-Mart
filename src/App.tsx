@@ -17,6 +17,7 @@ import {
   submitCheckoutOrder,
 } from './lib/storefrontService';
 import { buildValidatedReorderCart } from './lib/reorder';
+import { buildUniqueProductSlug, findProductByShareParam } from './lib/productSlug';
 import type {
   StorefrontCatalogItem,
   StorefrontMeta,
@@ -208,6 +209,7 @@ export default function App() {
   const [meta, setMeta] = useState<StorefrontMeta | null>(null);
   const [catalog, setCatalog] = useState<StorefrontCatalogItem[]>([]);
   const [hasLoadedCatalog, setHasLoadedCatalog] = useState(false);
+  const [hasLoadedLiveCatalog, setHasLoadedLiveCatalog] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [initError, setInitError] = useState<string | null>(null);
   const [isOffline, setIsOffline] = useState(
@@ -355,6 +357,9 @@ export default function App() {
       setInitError(null);
       hasLoadedInitialRef.current = true;
       setHasLoadedCatalog(true);
+      if (!snapshot.staleReason) {
+        setHasLoadedLiveCatalog(true);
+      }
       setIsLoading(false);
     } catch (err) {
       if (!isMountedRef.current) return;
@@ -601,23 +606,28 @@ export default function App() {
 
   useEffect(() => {
     if (!hasLoadedCatalog || hasAppliedDeepLinkRef.current || typeof window === 'undefined') return;
-    hasAppliedDeepLinkRef.current = true;
     const productParam = new URLSearchParams(window.location.search).get('product')?.trim();
-    if (!productParam) return;
-    const matched = catalog.find(
-      (p) => p.isActive && (p.id === productParam || p.productId === productParam)
-    );
-    if (matched) {
-      setSelectedProduct(matched);
+    if (!productParam) {
+      hasAppliedDeepLinkRef.current = true;
+      return;
     }
-  }, [hasLoadedCatalog, catalog]);
+    const matched = findProductByShareParam(productParam, catalog);
+    if (matched) {
+      hasAppliedDeepLinkRef.current = true;
+      setSelectedProduct(matched);
+      return;
+    }
+    if (hasLoadedLiveCatalog) {
+      hasAppliedDeepLinkRef.current = true;
+    }
+  }, [hasLoadedCatalog, hasLoadedLiveCatalog, catalog]);
 
   const handleSelectProduct = useCallback(
     (product: StorefrontCatalogItem) => {
       setSelectedProduct(product);
-      updateProductUrlParam(product.productId || product.id);
+      updateProductUrlParam(buildUniqueProductSlug(product, catalog));
     },
-    [updateProductUrlParam]
+    [updateProductUrlParam, catalog]
   );
 
   const handleCloseProductModal = useCallback(() => {
@@ -1233,6 +1243,11 @@ export default function App() {
           <ProductDetailModal
             isOpen={true}
             product={resolvedSelectedProduct}
+            shareSlug={
+              resolvedSelectedProduct
+                ? buildUniqueProductSlug(resolvedSelectedProduct, catalog)
+                : undefined
+            }
             existingBaseInCart={selectedProductCartBaseQty}
             onClose={handleCloseProductModal}
             onAddToCart={handleModalAddToCart}
